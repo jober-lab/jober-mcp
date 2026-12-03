@@ -311,7 +311,8 @@ describe('안내 전용 모드(단위)', () => {
 });
 
 describe('내장 사본 ↔ 원격 확정 응답(jober-api f8f2c42d2, fix1-api fix5)', () => {
-  // test/fixtures/remote-getting-started.json = jober-api f8f2c42d2 buildGettingStarted 실제 출력(운영 주소, client=claude, 이메일 켜짐, A안)
+  // test/fixtures/remote-getting-started.json = jober-api f8f2c42d2 buildGettingStarted 실제 출력(운영 주소, client=claude, 이메일 켜짐, A안).
+  // 2026-12-03: KAKAO note 만 jober-api fix/ai-agent-mcp-web-handoff 의 buildGettingStarted 출력으로 바꿨다(연동 준비물을 채널이 있을 때·없을 때로 나눔)
   const remoteExample = (): Record<string, unknown> =>
     JSON.parse(readFileSync(new URL('./fixtures/remote-getting-started.json', import.meta.url), 'utf8')) as Record<string, unknown>;
 
