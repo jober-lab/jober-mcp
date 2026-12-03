@@ -36,7 +36,7 @@ MCP 가 낯설어도 괜찮아요. AI 도구가 자버의 기능을 쓸 수 있�
 | 연결 방법 | 이렇게 시작하세요 |
 |---|---|
 | **설치 없이 연결하기(OAuth)** | AI 도구의 커넥터 또는 MCP 설정에 `https://api.jober.io/mcp` 를 추가하세요. 열리는 화면에서 자버에 로그인하고 연결을 허용하면 돼요([원격 URL 직접 연결](#원격-url-직접-연결-oauth)). |
-| **Claude Desktop 확장 프로그램(API 키)** | [jober-mcp.mcpb](https://github.com/jober-lab/jober-mcp/releases/latest/download/jober-mcp.mcpb) 를 내려받아 두 번 누르고, 설치 창에 자버 개인 API 키를 붙여 넣으세요. 설정 파일 편집이나 Node.js 설치가 필요 없어요([Claude Desktop](#claude-desktop)). |
+| **Claude Desktop 확장 프로그램(API 키)** | [jober-mcp.mcpb](https://github.com/jober-lab/jober-mcp/releases/latest/download/jober-mcp.mcpb) 를 내려받아 두 번 누르고, 설치 창에 자버 개인 API 키를 붙여 넣으세요. 설정 파일 편집이나 Node.js 설치가 필요 없어요([Claude Desktop](#claude-desktop)). 설치 파일은 GitHub Releases 에 올라간 뒤부터 받을 수 있어요(그 전에는 링크가 열리지 않으니 아래 패키지 방법을 쓰세요). |
 | **내 컴퓨터에서 패키지로 연결하기(API 키)** | `npx -y @joberhr/jober-mcp` 를 MCP 서버 실행 명령으로 등록하세요. 설정의 `JOBER_API_KEY` 에 자버 개인 API 키를 넣으면 돼요([설치](#설치)). |
 
 패키지로 연결한다면 [설정 > AI 도구 연동](https://jober.io/settings/integrations)에서 개인 API 키(`jbr_live_...`)를 **'발송까지(권장)'** 권한으로 발급해 주세요. 권한을 줄여 만든 키는 명단 등록·발송 단계에서 막히고, 키 권한은 만든 뒤 바꿀 수 없어 새로 만들어야 해요. 키를 `JOBER_API_KEY` 에 넣은 뒤 MCP 서버를 다시 시작하면 돼요.
@@ -123,10 +123,12 @@ MCP 클라이언트에 보이는 서버 표시 이름(title)은 원격과 같은
 | 채널 | `channel` 값 | 상태 | 알아 둘 것 |
 |---|---|---|---|
 | 이메일 | `EMAIL` | 가능 | 가입 후 바로 보낼 수 있습니다(선불 잔액 차감, 가입 보너스 500원으로 약 10건). 카카오 채널을 연동하기 전에는 알림톡과 합쳐 체험 10건까지이고 충전해도 늘지 않으며, 10건을 넘기려면 카카오 채널 연동과 충전이 모두 필요합니다(남은 수는 `channels[EMAIL].quota`). 보내기 전에 스팸 검사를 거칩니다. 밤에도 자동 예약 없이 바로 보냅니다(낮 시간 권장). 받는 사람은 연락처의 이메일 칸(`recipients.columnMap.email`)으로 정합니다. 광고성이면 서버가 제목 앞 `(광고)`, 수신거부, 보내는 곳 이름·연락처를 강제합니다(없으면 `guide` 가 `email.sender` 를 묻습니다) |
-| 카카오 알림톡 | `KAKAO`(기본값) | 가능 | 채널 연동 전에는 체험 10건(이메일과 합쳐 10건), 외부 링크·광고 쿠폰 알림톡은 스페이스 누적 3명까지(발송을 나눠도 합산). 광고성 알림톡이 밤 9시~아침 8시(한국 시간)에 걸리면 예약 시각 이후 첫 08:00(한국 시간)으로 자동 예약하고, 정보성 알림톡은 바로 보냅니다. 연동에는 사업자등록증, 카카오 비즈니스 채널(카카오 심사 3~4일), 고객센터 번호, 인증번호와 연동비 50,000원(부가세 별도)이 필요하며 연동은 사용자가 웹에서 직접 합니다 |
+| 카카오 알림톡 | `KAKAO`(기본값) | 가능 | 채널 연동 전에는 체험 10건(이메일과 합쳐 10건), 외부 링크·광고 쿠폰 알림톡은 스페이스 누적 3명까지(발송을 나눠도 합산). 광고성 알림톡이 밤 9시~아침 8시(한국 시간)에 걸리면 예약 시각 이후 첫 08:00(한국 시간)으로 자동 예약하고, 정보성 알림톡은 바로 보냅니다. 카카오 비즈니스 채널이 이미 있으면 채널 검색용 아이디, 채널 카테고리, 채널 관리자 휴대폰 인증번호, 카카오 비즈니스 관리자센터 설정(비즈니스 심사 완료·채널 공개·고객센터 전화번호)과 연동비 50,000원(부가세 별도)으로 연동합니다. 채널이 없으면 카카오 비즈니스에서 먼저 개설합니다(사업자등록증 필요, 카카오 심사 3~4일). 연동은 사용자가 웹(`onboarding.nextStep.actionUrl` 또는 `channels[KAKAO].setup.connectUrl`)에서 직접 하고, 끝나면 AI 도구로 돌아와 이어서 합니다 |
 | 문자 | `SMS` | 준비 중(서버 설정으로 열면 `channels[SMS].available: true`) | 문자 발송은 준비 중이에요. 아래는 서버에서 문자를 연 뒤의 규칙입니다. 정보성 안내만 보냅니다(광고성이면 400 `J_41_21_1_10`, 알림톡·이메일로 보내 주세요). 건당 50원(선불). 자버 전자문서 설정에서 문자 발송을 켜야 하고(꺼져 있으면 409 `J_41_23_1_19` + `data.settingsUrl`), 발신번호를 등록하기 전에는 자버 공용 번호로 3건, 등록 뒤에는 하루 50명·한 번에 30명·누적 300명까지입니다(넘으면 409 `J_41_23_1_18`). 맨 앞에 `[스페이스 이름]` 이 붙고 본문은 800바이트(한글 약 400자)까지, 90바이트를 넘으면 LMS 로 나갑니다. 문자 기능이 꺼진 서버에서는 넣으면 400 `J_41_21_1_8` |
 
-- 실제로 쓸 수 있는지는 `get_send_readiness` 의 `channels[]`(순서 EMAIL·KAKAO·SMS)와 `onboarding.nextStep` 으로 확인하세요. 이메일은 서버 설정에 따라 아직 열려 있지 않을 수 있습니다(404 `J_41_20_1_2`).
+- 실제로 쓸 수 있는지는 `get_send_readiness` 의 `channels[]`(순서 EMAIL·KAKAO·SMS)와 `onboarding.nextStep` 으로 확인하세요. 사람이 자버 웹에서 할 일(카카오 채널 연동·충전)이 있으면 `nextStep.actionUrl`·`actionLabel` 이 함께 오니 그 주소를 주고, 사용자가 마쳤다고 하면 `get_send_readiness` 를 다시 불러 확인하세요.
+- 발송이 스팸 판정으로 보류되면 캠페인·발송·결과 응답의 `review`(`PENDING` 자버 확인 중, `REJECTED` 보내지 않기로 함, `EXPIRED` 예약 시각까지 확인이 끝나지 않음)와 `review.message` 가 옵니다. 사용자에게 그대로 전하세요. 확인 중이면 `get_campaign_results` 의 `retryAfterSec` 만큼 기다렸다 다시 조회하세요. `REJECTED` 는 자버 고객센터 문의를 안내하고, `EXPIRED` 면 새로 만들어야 합니다(`draft_send`).
+- `submit_send`·`get_campaign_results` 결과의 `links.history` 는 자버 웹 발송 내역 주소입니다(작업이 아직 없으면 `null`).
 - `channel` 을 넣지 않은 기존 호출은 모두 알림톡(`KAKAO`)으로 동작합니다. 카카오 채널 미연동 스페이스는 기본으로 이메일과 알림톡이 체험 10건을 함께 씁니다(`notices` 의 `EMAIL_SHARES_KAKAO_TRIAL`). 충전해도 이 10건은 늘지 않습니다. 서버 설정에 따라 체험 공유 대신 가입 초기 하루 200명 상한이 걸릴 수 있으니 실제 값은 `channels[EMAIL].quota` 로 확인하세요.
 - 보낼 인원이 정해졌으면 `get_send_readiness` 에 `targets` 를 넣으세요. `channels[].capacity` 에 지금 보낼 수 있는 수(`now`), 모자란 수(`shortBy`), 해제 방법(`unlock`: 충전 `CHARGE`·카카오 채널 연동 `CONNECT_KAKAO_CHANNEL`·다음 날 `WAIT_DAILY_RESET`)이 나옵니다.
 - 잔액이 부족하면 409 `J_41_23_1_14` 이고, `data.prepaidUrl`(충전)·`data.pricingUrl`(요금제)을 사용자에게 알려 주면 됩니다.
@@ -154,7 +156,7 @@ claude mcp add jober -e JOBER_API_KEY=jbr_live_xxxxxxxx -- npx -y @joberhr/jober
 
 **가장 쉬운 방법: 확장 프로그램(.mcpb)**
 
-1. [jober-mcp.mcpb](https://github.com/jober-lab/jober-mcp/releases/latest/download/jober-mcp.mcpb) 를 내려받습니다.
+1. [jober-mcp.mcpb](https://github.com/jober-lab/jober-mcp/releases/latest/download/jober-mcp.mcpb) 를 내려받습니다. 링크가 열리지 않으면 아직 Releases 에 올라가지 않은 것이니 아래 "직접 설정 파일에 넣기" 방법을 쓰세요.
 2. 파일을 두 번 누르거나 Claude Desktop **설정 > 확장 프로그램(Extensions)** 화면으로 끌어다 놓습니다.
 3. 설치 창의 **자버 개인 API 키** 칸에 키(`jbr_live_...`)를 붙여 넣고 설치합니다. 키는 OS 보안 저장소에 저장됩니다.
 
@@ -386,12 +388,13 @@ OAuth 대신 개인 API 키를 쓰려면 `Authorization: Bearer jbr_live_xxxxxxx
 | 툴이 `get_started` 하나만 보임, stderr 에 `guide mode` | 안내 전용 모드입니다. 클라이언트 설정의 `env` 에 개인 API 키(`jbr_live_` 로 시작하는 전체 값)를 넣었는지 확인하고 MCP 서버를 다시 시작 |
 | 툴이 `get_started` 하나만 보임, stderr 에 `키가 거절되어 안내 모드로 바꿨어요` | 자버 서버가 키를 거절(HTTP 401). 키 전체를 앞뒤 공백 없이 붙여 넣었는지 확인하고, 그래도 안 되면 [설정 > AI 도구 연동](https://jober.io/settings/integrations)에서 새 개인 키를 만들어 바꾼 뒤 다시 시작. 키를 만든 분이 관리자가 아니게 됐다면 관리자에게 권한을 요청 |
 | `J_41_23_1_14`(툴 오류, REST 409) | 선불 잔액 부족. `data.prepaidUrl` 에서 충전하거나 받는 사람을 줄인 뒤 다시 준비(`data.balance`·`estimatedCost`·`shortBy`) |
-| `J_41_20_1_2`(툴 오류, REST 404) | 이메일 발송이 아직 열려 있지 않음. 알림톡(`KAKAO`)으로 보내기 |
+| `J_41_23_1_13`(툴 오류, REST 409) | 카카오 채널 연동 전 외부 링크·광고 쿠폰 알림톡 스페이스 누적 3명 상한. 카카오 채널을 연동하면 풀림(`data.connectUrl`) |
+| `J_41_23_1_20`(툴 오류, REST 400) | 예약 발송이 필요한데 요금제 구독이 없음. `data.reason` 이 `QUIET_HOURS` 면 밤 9시~아침 8시(한국 시간) 광고 알림톡이라 자동 예약되는 경우이니 아침 8시 이후 다시 준비하거나 요금제를 구독. `USER_SCHEDULED` 면 사용자가 정한 예약 시각이라 요금제를 구독하거나 예약 없이 다시 준비(지금이 광고 알림톡 야간이면 아침 8시 이후). 캠페인에 예약 시각이 저장돼 있으면(`data.scheduleSource`, `data.nextActions`) `update_campaign` 으로 `scheduledAt: null` 을 먼저 보내 지운 뒤 다시 준비(`data.pricingUrl`, `data.limits`) |
 | `J_41_21_1_8`·`J_41_21_1_7`(툴 오류, REST 400) | 이 서버에서 문자(`SMS`)가 아직 꺼져 있음(`channels[SMS].available: false`, `reason: "FLAG_OFF"`), 그 밖 `channel` 값은 잘못됨. `EMAIL`·`KAKAO`·`SMS` 중 쓸 수 있는 것으로 |
 | `J_41_21_1_10`(툴 오류, REST 400) | 광고성 내용은 문자로 보낼 수 없음. 알림톡이나 메일로(`data.suggest`) |
 | `J_41_23_1_17`(툴 오류, REST 409) | 테스트 발송 하루 5번을 다 씀(스페이스·채널 합산, `data.resetAt` 에 다시 가능) |
 | `J_41_23_1_18`·`J_41_23_1_19`(툴 오류, REST 409) | 문자 발송 한도 초과(`data.code`), 또는 자버에서 문자 발송을 켜지 않음(`data.settingsUrl` 을 사용자에게 주기) |
-| `자버 AI 에이전트 연결은 아직 준비 중이에요(HTTP 403, J_41_25_3_1)` | 자버 MCP 연결이 아직 열려 있지 않음. 그동안은 웹(`https://jober.io/ai/kakao/infotalk`)에서 사용 |
+| `자버 AI 에이전트 연결은 아직 준비 중이에요(HTTP 403, J_41_25_3_1)` | 지금 자버 서버는 이 응답을 보내지 않습니다(2026-11-09 에 연결 스위치 폐지). 자체 설치한 옛 서버에 붙였을 때만 보이며, 그동안은 웹(`https://jober.io/ai/kakao/infotalk`)에서 사용 |
 | `이 개인 API 키에는 … 권한이 없어` (`J_41_25_3_3`) | 키를 만들 때 그 권한을 빼고 만듦. 개인 키 권한은 바꿀 수 없으니 '발송까지(권장)'로 새 키를 만들어 `JOBER_API_KEY` 를 바꾸고 다시 시작 |
 | `차단된 계정·스페이스이거나 …(HTTP 403, J_41_25_3_4)` | 계정·스페이스·접속 위치가 차단됨. 자버 고객센터에 문의 |
 | `J_41_22_3_1`(툴 오류) | 키 주인에게 그 스페이스의 연락처 보기·수정 권한이 없음 |
