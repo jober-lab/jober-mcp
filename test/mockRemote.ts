@@ -8,8 +8,9 @@ import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } fr
 export const VALID_KEY = 'jbr_live_TESTKEY0000000000000000000000000';
 export const GUIDE_PATH = '/ai-agent/v2/public/getting-started';
 
-// CONTRACTS.md 6장 툴 목록
+// CONTRACTS.md 6장 툴 목록. 2026-12-07 웹 parity 1단계: 원격처럼 대화형 agent_chat 을 맨 앞에 둔다
 export const CONTRACT_TOOLS = [
+  'agent_chat',
   'convert_message',
   'get_campaign',
   'update_campaign',
@@ -30,6 +31,54 @@ export const CONTRACT_TOOLS = [
 
 const PAGE_SIZE = 10;
 
+// 원격 agent_chat toResult 모양(jober-api routes/mcp/tools.js): 안내 글 + 턴 글 + 미리보기 PNG, structuredContent(notice·text = 같은 글 + 상태), 웹 턴 JSON 은 _meta['jober/turn']
+// 1x1 투명 PNG(base64)
+export const AGENT_CHAT_PNG =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+const AGENT_CHAT_SESSION = 'mcp_TESTSESSION000000000000000000000';
+const AGENT_CHAT_CAMPAIGN = '00000000-0000-0000-0000-000000000001';
+// 원격 AgentChatService.agentChat 의 meta(웹 /chat 응답과 같은 턴 JSON)
+export const AGENT_CHAT_TURN_META = {
+  schemaVersion: 1,
+  sessionId: AGENT_CHAT_SESSION,
+  campaignUuid: AGENT_CHAT_CAMPAIGN,
+  // jober-api contracts/turnContract.js 모양
+  turn: {
+    intentType: 'source_message_conversion',
+    actionType: 'agent_draft_ready',
+    cardVariant: 'agent-draft',
+    card: { campaign: { uuid: AGENT_CHAT_CAMPAIGN, status: 'READY', revision: 1 } },
+    text: '알림톡 초안을 만들었어요.',
+  },
+};
+// 원격 AgentChatService.agentChat 의 data(structuredContent)
+export const AGENT_CHAT_DATA = {
+  notice: '[안내] 자버 화면과 같은 결과입니다.',
+  text: ['알림톡 초안을 만들었어요.', '선택지:', '1) 이대로 좋아요', '2) 문구 고치기'].join(String.fromCharCode(10)),
+  sessionId: AGENT_CHAT_SESSION,
+  campaignUuid: AGENT_CHAT_CAMPAIGN,
+  cardVariant: 'agent-draft',
+  campaignStatus: 'READY',
+  choices: [
+    { n: 1, label: '이대로 좋아요' },
+    { n: 2, label: '문구 고치기' },
+  ],
+  continueUrl: `https://jober.io/ai/agent?c=${AGENT_CHAT_SESSION}`,
+  previewUrl: 'https://api.jober.io/ai-agent/v2/public/preview/test',
+  previewAttached: true,
+};
+export function agentChatResult(args: Record<string, unknown>) {
+  return {
+    content: [
+      { type: 'text' as const, text: '[안내] 자버 화면과 같은 결과입니다.' },
+      { type: 'text' as const, text: `> ${String(args.message ?? args.choice ?? '')}\n1) 이대로 좋아요\n2) 문구 고치기` },
+      { type: 'image' as const, data: AGENT_CHAT_PNG, mimeType: 'image/png' },
+    ],
+    structuredContent: AGENT_CHAT_DATA,
+    _meta: { 'jober/turn': AGENT_CHAT_TURN_META },
+  };
+}
+
 export interface RecordedRequest {
   authorization: string | undefined;
   userAgent: string | undefined;
@@ -48,6 +97,10 @@ export interface GuideResponse {
 
 export interface MockRemote {
   url: string;
+  /** tools/call 응답 지연(ms). agent_chat 처럼 오래 걸리는 원격 재현 */
+  toolDelayMs: number;
+  /** 지정하면 지연 동안 이 간격(ms)으로 진행 알림(notifications/progress)을 보낸다(요청에 progressToken 이 있을 때, SSE 응답 모드) */
+  progressEveryMs: number | undefined;
   requests: RecordedRequest[];
   /** 지정하면 모든 POST 에 이 HTTP 상태로 응답한다(장애 재현). */
   forceStatus: number | undefined;
@@ -60,7 +113,7 @@ export interface MockRemote {
   close(): Promise<void>;
 }
 
-function buildServer(): Server {
+function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined }): Server {
   const server = new Server({ name: 'mock-jober-remote', version: '0.0.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, (request) => {
     const start = request.params?.cursor === 'page2' ? PAGE_SIZE : 0;
@@ -71,11 +124,26 @@ function buildServer(): Server {
     }));
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
   });
-  server.setRequestHandler(CallToolRequestSchema, (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args = {} } = request.params;
     if (!CONTRACT_TOOLS.includes(name)) {
       throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
     }
+    if (mock.toolDelayMs > 0) {
+      const progressToken = request.params._meta?.progressToken;
+      const every = mock.progressEveryMs;
+      let progress = 0;
+      const timer =
+        every && progressToken !== undefined
+          ? setInterval(() => {
+              progress += 1;
+              void extra.sendNotification({ method: 'notifications/progress', params: { progressToken, progress } }).catch(() => undefined);
+            }, every)
+          : undefined;
+      await new Promise((resolve) => setTimeout(resolve, mock.toolDelayMs));
+      if (timer) clearInterval(timer);
+    }
+    if (name === 'agent_chat') return agentChatResult(args);
     if (name === 'submit_send' && !args.idempotencyKey) {
       return { content: [{ type: 'text', text: 'idempotencyKey 가 필요합니다' }], isError: true };
     }
@@ -109,6 +177,8 @@ export async function startMockRemote(): Promise<MockRemote> {
   const mock = {
     forceStatus: undefined as number | undefined,
     forceBody: undefined as unknown,
+    toolDelayMs: 0,
+    progressEveryMs: undefined as number | undefined,
     guide: undefined as GuideResponse | undefined,
   };
 
@@ -148,8 +218,9 @@ export async function startMockRemote(): Promise<MockRemote> {
           .end(JSON.stringify({ message: 'invalid token' }));
         return;
       }
-      const server = buildServer();
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      const server = buildServer(mock);
+      // 진행 알림을 보낼 때만 SSE 응답(원격 jober-api 는 JSON 응답 모드라 진행 알림이 없다)
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: mock.progressEveryMs === undefined });
       res.on('close', () => {
         void transport.close();
         void server.close();
