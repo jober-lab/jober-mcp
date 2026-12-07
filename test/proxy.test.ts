@@ -5,19 +5,19 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkApiKey, ConfigError, KEY_ISSUE_URL, loadConfig, loadStartupConfig, resolveEndpoint } from '../src/config.js';
 import { createGuideServer } from '../src/guideMode.js';
-import { createProxyServer, type ProxyServer } from '../src/proxy.js';
-import { CONTRACT_TOOLS, startMockRemote, VALID_KEY, type MockRemote } from './mockRemote.js';
+import { createProxyServer, REMOTE_TOOL_CALL_TIMEOUT_MS, type ProxyOptions, type ProxyServer } from '../src/proxy.js';
+import { AGENT_CHAT_DATA, AGENT_CHAT_PNG, AGENT_CHAT_TURN_META, CONTRACT_TOOLS, startMockRemote, VALID_KEY, type MockRemote } from './mockRemote.js';
 
 const VERSION = '0.0.0-test';
 // 가입 링크(MCP 유입 표식, client=local). 오픈 리다이렉트가 없는 고정 경로.
 const SIGNUP_URL = 'https://jober.io/start/ai?src=mcp&client=local';
 const ENTRY = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 
-async function connectLocal(apiBase: string, apiKey = VALID_KEY): Promise<{ client: Client; proxy: ProxyServer }> {
-  const proxy = createProxyServer(loadConfig({ JOBER_API_BASE: apiBase, JOBER_API_KEY: apiKey }), VERSION);
+async function connectLocal(apiBase: string, apiKey = VALID_KEY, options?: ProxyOptions): Promise<{ client: Client; proxy: ProxyServer }> {
+  const proxy = createProxyServer(loadConfig({ JOBER_API_BASE: apiBase, JOBER_API_KEY: apiKey }), VERSION, options);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await proxy.server.connect(serverTransport);
   const client = new Client({ name: 'local-test-client', version: '0.0.0' });
@@ -56,8 +56,8 @@ describe('원격 jober MCP 프록시', () => {
   let remote: MockRemote;
   let opened: Array<{ client: Client; proxy: ProxyServer }> = [];
 
-  const open = async (apiBase: string, apiKey?: string) => {
-    const pair = await connectLocal(apiBase, apiKey);
+  const open = async (apiBase: string, apiKey?: string, options?: ProxyOptions) => {
+    const pair = await connectLocal(apiBase, apiKey, options);
     opened.push(pair);
     return pair.client;
   };
@@ -128,7 +128,7 @@ describe('원격 jober MCP 프록시', () => {
     expect(instructions).toContain('J_41_23_1_14');
     expect(instructions).toContain('data.prepaidUrl');
     expect(instructions).toContain('channels[KAKAO].setup');
-    expect(instructions).toContain('카카오 알림톡·이메일 발송 도구입니다');
+    expect(instructions).toContain('알림톡·이메일 발송 도구입니다');
     expect(instructions).toContain('야간 규칙은 채널별입니다: 광고성 알림톡만 KST 21:00~08:00');
     expect(instructions).toContain('정보성 알림톡과 이메일(광고성 포함)은 야간에도 자동 예약 없이 바로 보냅니다');
     expect(instructions).toContain('예약 시각 이후 첫 08:00(KST)');
@@ -136,8 +136,24 @@ describe('원격 jober MCP 프록시', () => {
     expect(instructions).not.toContain('ask the user when the channel is not decided');
   });
 
-  it('instructions 는 원격(jober-api routes/mcp/server.js, feature/ai-agent-html-design edit_page) 실제 렌더 값과 바이트 단위로 같다', async () => {
-    // test/fixtures/remote-instructions.txt = 원격 server.js 를 require 해 buildMcpServer 가 넘긴 instructions(ccg-newagent-v5/fix1-api.md 4-2 와 같음)
+  it('instructions 는 대화형 agent_chat(웹과 같은 엔진)을 안내하고, 대화로 만든 발송은 사람이 자버 화면에서 보낸다고 알린다(2026-12-07 웹 parity 1단계)', async () => {
+    const client = await open(remote.url);
+    const instructions = client.getInstructions() ?? '';
+    // 첫 문장 안에서 대화형 agent_chat 을 가리킨다(Claude Code 가 4,096자에서 자르므로 앞쪽)
+    expect(instructions.indexOf('agent_chat')).toBeGreaterThan(0);
+    expect(instructions.indexOf('agent_chat')).toBeLessThan(200);
+    expect(instructions).toContain('자버 웹(/ai/agent)');
+    expect(instructions).toContain('sessionId');
+    expect(instructions).toContain('choice');
+    expect(instructions).toContain('continueUrl');
+    expect(instructions).toContain('[보내기]');
+    expect(instructions).toContain('J_41_23_4_12');
+    expect(instructions).toContain('인용(>)');
+    expect(instructions).toMatch(/Conversations use agent_chat/);
+  });
+
+  it('instructions 는 원격(jober-api routes/mcp/server.js, 2026-12-07 웹 parity 1단계 agent_chat) 실제 렌더 값과 바이트 단위로 같다', async () => {
+    // test/fixtures/remote-instructions.txt = 원격 server.js 를 require 해 뽑은 INSTRUCTIONS(stdout 만, jober-api feature 워크트리 2026-12-07)
     const expected = readFileSync(new URL('./fixtures/remote-instructions.txt', import.meta.url), 'utf8');
     const client = await open(remote.url);
     expect(Buffer.from(client.getInstructions() ?? '', 'utf8').equals(Buffer.from(expected, 'utf8'))).toBe(true);
@@ -314,6 +330,61 @@ describe('원격 jober MCP 프록시', () => {
 
     const forwarded = remote.requests.map((request) => request.body as { method?: string; params?: unknown });
     expect(forwarded.find((body) => body.method === 'tools/call')?.params).toEqual({ name: 'update_campaign', arguments: args });
+  });
+
+  it('agent_chat 결과의 글·미리보기 이미지·structuredContent·_meta(jober/turn)를 잃지 않고 그대로 넘긴다', async () => {
+    const client = await open(remote.url);
+    expect((await client.listTools()).tools[0]?.name).toBe('agent_chat');
+    const args = { message: '내일 오후 3시 세미나 안내 알림톡 보내 줘' };
+    const result = await client.callTool({ name: 'agent_chat', arguments: args });
+    expect(result.isError).toBeFalsy();
+    const content = result.content as Array<Record<string, unknown>>;
+    expect(content.map((block) => block.type)).toEqual(['text', 'text', 'image']);
+    expect(content[1]?.text).toContain(`> ${args.message}`);
+    expect(content[2]).toEqual({ type: 'image', data: AGENT_CHAT_PNG, mimeType: 'image/png' });
+    expect(result.structuredContent).toEqual(AGENT_CHAT_DATA);
+    // SDK CallToolResultSchema 파싱(프록시 쪽 원격 응답·로컬 서버 응답 검증)을 두 번 지나도 _meta 의 임의 키가 남는다
+    expect(result._meta).toEqual({ 'jober/turn': AGENT_CHAT_TURN_META });
+  });
+
+  it('원격 tools/call 은 SDK 기본 60초가 아니라 넉넉한 시간(2분)을 기다리고 진행 알림이 오면 다시 센다', async () => {
+    expect(REMOTE_TOOL_CALL_TIMEOUT_MS).toBe(120_000);
+    // agent_chat 원격 요청 예산 52초 + 망 지연이 SDK 기본 60초에 걸리지 않게
+    expect(REMOTE_TOOL_CALL_TIMEOUT_MS).toBeGreaterThan(60_000 + 52_000 / 2);
+    const spy = vi.spyOn(Client.prototype, 'request');
+    try {
+      const client = await open(remote.url);
+      await client.callTool({ name: 'agent_chat', arguments: { message: '안녕' } });
+      // 로컬 테스트 클라이언트의 호출(this === client)이 아니라 프록시가 원격으로 보낸 tools/call 의 옵션
+      const forwarded = spy.mock.calls.filter(([request], index) => request.method === 'tools/call' && spy.mock.contexts[index] !== client);
+      expect(forwarded).toHaveLength(1);
+      expect(forwarded[0]?.[2]).toMatchObject({ timeout: REMOTE_TOOL_CALL_TIMEOUT_MS, resetTimeoutOnProgress: true });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('원격이 대기 시간보다 늦으면 연결을 끊지 않고 재시도 대신 상태 확인을 안내하며, 진행 알림이 오는 동안은 끊지 않는다', async () => {
+    // 대기 시간을 줄여(300ms) 재현: 원격 응답 700ms
+    remote.toolDelayMs = 700;
+    const client = await open(remote.url, undefined, { toolCallTimeoutMs: 300 });
+    const late = await client.callTool({ name: 'agent_chat', arguments: { message: '안녕' } });
+    expect(late.isError).toBe(true);
+    expect(firstText(late)).toContain('시간 초과');
+    expect(firstText(late)).toContain('같은 요청을 바로 다시 보내지 말고');
+    const callsBefore = remote.requests.filter((request) => (request.body as { method?: string }).method === 'tools/call').length;
+    expect(callsBefore).toBe(1);
+
+    // 원격이 100ms 마다 진행 알림을 보내면(SSE) 300ms 대기 시간을 넘겨도 끝까지 기다린다(resetTimeoutOnProgress)
+    remote.progressEveryMs = 100;
+    const progress: number[] = [];
+    const slow = await client.callTool({ name: 'agent_chat', arguments: { message: '안녕' } }, undefined, {
+      onprogress: (event) => progress.push(event.progress),
+      timeout: 5_000,
+    });
+    expect(slow.isError).toBeFalsy();
+    expect(slow._meta).toEqual({ 'jober/turn': AGENT_CHAT_TURN_META });
+    expect(progress.length).toBeGreaterThan(0);
   });
 
   it('원격 툴의 isError 결과를 그대로 돌려준다', async () => {
@@ -567,5 +638,24 @@ describe('배포 메타데이터', () => {
     expect(readme).toContain('It is not Jobber');
     expect(readme.indexOf('## English summary')).toBeGreaterThan(0);
     expect(readme.indexOf('## English summary')).toBeLessThan(readme.indexOf('## 할 수 있는 일'));
+  });
+
+  it('README 는 툴 23개(대화형 기본 agent_chat + 자동화·API 용 22개)와 대화로 만든 발송은 자버 화면에서 사람이 보낸다는 것을 원격 설명과 같게 싣는다', () => {
+    const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+    expect(readme).toContain('the 23 tools listed below');
+    expect(readme).not.toContain('the 22 tools listed below');
+    expect(readme).toContain('툴은 23개입니다');
+    // 원격 tools.js LEGACY_TOOL_NOTE 와 같은 문구
+    expect(readme).toContain('[자동화·API 용. 사람과 대화하며 만들 때는 agent_chat(자버 웹과 같은 흐름)]');
+    const table = readme.slice(readme.indexOf('## 툴 목록'), readme.indexOf('## 대화형 흐름'));
+    const rows = table.split('\n').filter((line) => line.startsWith('| `'));
+    expect(rows[0]).toMatch(/^\| `agent_chat` \| \*\*대화형 기본 툴\.\*\*/);
+    expect(rows[0]).toContain('J_41_23_4_12');
+    expect(rows[0]).toContain('continueUrl');
+    // 원격 23개 + 안내 전용 모드의 get_started(로컬)
+    expect(rows.length).toBe(24);
+    expect(readme).toContain('## 대화형 흐름 (agent_chat, 기본)');
+    expect(readme).toContain('## 자동화·API 흐름 (guide 따르기)');
+    expect(readme).toContain('[보내기]');
   });
 });
