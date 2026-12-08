@@ -8,9 +8,15 @@ import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } fr
 export const VALID_KEY = 'jbr_live_TESTKEY0000000000000000000000000';
 export const GUIDE_PATH = '/ai-agent/v2/public/getting-started';
 
-// CONTRACTS.md 6장 툴 목록. 2026-12-07 웹 parity 1단계: 원격처럼 대화형 agent_chat 을 맨 앞에 둔다
+// 서버 툴 목록 전부(jober-api routes/mcp/tools.js 의 tools/list 순서와 같은 24개, 2026-12-08 ccg-rev R2 #13: 6개 누락분 보강).
+// 2026-12-07 웹 parity 1단계: 원격처럼 대화형 agent_chat 을 맨 앞에 둔다. 3단계: 카드 버튼 agent_action 이 둘째
 export const CONTRACT_TOOLS = [
   'agent_chat',
+  'agent_action',
+  'get_send_readiness',
+  'draft_send',
+  'answer_questions',
+  'set_direct_link',
   'convert_message',
   'get_campaign',
   'update_campaign',
@@ -18,9 +24,11 @@ export const CONTRACT_TOOLS = [
   'list_surveys',
   'generate_survey',
   'select_survey',
+  'edit_page',
   'get_job',
   'preview_recipients',
   'commit_recipients',
+  'send_test',
   'prepare_send',
   'submit_send',
   'cancel_scheduled_send',
@@ -29,7 +37,8 @@ export const CONTRACT_TOOLS = [
   'list_campaigns',
 ];
 
-const PAGE_SIZE = 10;
+// tools/list 한 페이지 크기(24개를 두 페이지로: 커서 통과를 그대로 검증한다)
+export const PAGE_SIZE = 12;
 
 // 원격 agent_chat toResult 모양(jober-api routes/mcp/tools.js): 안내 글 + 턴 글 + 미리보기 PNG, structuredContent(notice·text = 같은 글 + 상태), 웹 턴 JSON 은 _meta['jober/turn']
 // 1x1 투명 PNG(base64)
@@ -79,6 +88,101 @@ export function agentChatResult(args: Record<string, unknown>) {
   };
 }
 
+// 원격 agent_action toResult 모양(jober-api routes/mcp/tools.js, 2026-12-07 웹 parity 3단계): 안내 글 + 결과 글, 작은 structuredContent,
+// 웹 카드 REST 응답과 같은 전체 결과는 _meta['jober/action']
+export const AGENT_ACTION_META = {
+  schemaVersion: 1,
+  sessionId: AGENT_CHAT_SESSION,
+  campaignUuid: AGENT_CHAT_CAMPAIGN,
+  op: 'RECIPIENTS_PREVIEW',
+  actionId: 'recipient-file',
+  // surface 가 app 이 아닌 서버 결과는 사람 목록 칸(invalid 등)을 개수(invalidCount)로 바꿔 싣는다(AgentChatService.withoutPersonalFields, ccg-rev R2 C7)
+  result: { targets: 2, invalidCount: 0, dupInFile: 0, optedOut: 0 },
+};
+export const AGENT_ACTION_DATA = {
+  notice: '[안내] 자버 화면 카드 버튼과 같은 결과입니다.',
+  text: '명단 확인: 보낼 사람 2명',
+  sessionId: AGENT_CHAT_SESSION,
+  campaignUuid: AGENT_CHAT_CAMPAIGN,
+  op: 'RECIPIENTS_PREVIEW',
+  ok: true,
+  nextCardVariants: [],
+  choices: [],
+  continueUrl: `https://jober.io/ai/agent?c=${AGENT_CHAT_SESSION}`,
+  previewUrl: null,
+  previewAttached: false,
+};
+export function agentActionResult() {
+  return {
+    content: [
+      { type: 'text' as const, text: '[안내] 자버 화면 카드 버튼과 같은 결과입니다.' },
+      { type: 'text' as const, text: '명단 확인: 보낼 사람 2명' },
+    ],
+    structuredContent: AGENT_ACTION_DATA,
+    _meta: { 'jober/action': AGENT_ACTION_META },
+  };
+}
+// 원격 tools/list 의 agent_chat·agent_action 추가 칸(outputSchema = jober-api contracts/actionContract.js 정본과 같은 필수 칸, _meta = MCP Apps 가시성).
+// 2026-12-08 ccg-rev R1 #19: 축약본이 아니라 서버 정본의 필수 칸 전부(공통 notice·text·sessionId·campaignUuid·choices·continueUrl·previewUrl·previewAttached,
+// agent_action 은 op·ok·nextCardVariants 까지). 서버 계약을 바꾸면 여기도 같이 바꾼다(프록시 테스트가 이 모양으로 결과를 검증한다)
+const CHOICES_SCHEMA = {
+  type: 'array',
+  items: { type: 'object', properties: { n: { type: 'integer' }, label: { type: 'string' } }, required: ['n', 'label'] },
+};
+const NULLABLE_STRING = { type: ['string', 'null'] };
+// 권한이 없어 멈춘 하위 경로(actionContract scopeDenied: requiredScope nullable + requiredScopes optional, 2026-12-08 ccg-rev R2 #13)
+const SCOPE_DENIED_SCHEMA = {
+  type: 'object',
+  properties: { requiredScope: NULLABLE_STRING, requiredScopes: { type: 'array', items: { type: 'string' } } },
+  required: ['requiredScope'],
+};
+const COMMON_OUTPUT_PROPERTIES = {
+  notice: { type: 'string' },
+  text: { type: 'string' },
+  sessionId: { type: 'string' },
+  campaignUuid: NULLABLE_STRING,
+  choices: CHOICES_SCHEMA,
+  continueUrl: { type: 'string' },
+  previewUrl: NULLABLE_STRING,
+  previewAttached: { type: 'boolean' },
+  scopeDenied: SCOPE_DENIED_SCHEMA,
+};
+const COMMON_OUTPUT_REQUIRED = ['notice', 'text', 'sessionId', 'campaignUuid', 'choices', 'continueUrl', 'previewUrl', 'previewAttached'];
+const UI_VISIBILITY_META = { ui: { visibility: ['model', 'app'] } };
+export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
+  agent_chat: {
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ...COMMON_OUTPUT_PROPERTIES,
+        cardVariant: NULLABLE_STRING,
+        campaignStatus: NULLABLE_STRING,
+        webStep: { type: 'boolean' },
+        localStep: { type: 'boolean' },
+        jobUuid: { type: 'string' },
+      },
+      required: COMMON_OUTPUT_REQUIRED,
+    },
+    _meta: UI_VISIBILITY_META,
+  },
+  agent_action: {
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ...COMMON_OUTPUT_PROPERTIES,
+        op: { type: 'string' },
+        ok: { type: 'boolean' },
+        nextCardVariants: { type: 'array', items: { type: 'string' } },
+        campaignStatus: NULLABLE_STRING,
+        // 예산이 모자라 다음 카드·선택지를 뺀 결과(서버 actionContract agentActionOutput.webStep 과 같게, 3단계 ccg-rev R4 #9a)
+        webStep: { type: 'boolean' },
+      },
+      required: [...COMMON_OUTPUT_REQUIRED, 'op', 'ok', 'nextCardVariants'],
+    },
+    _meta: UI_VISIBILITY_META,
+  },
+};
+
 export interface RecordedRequest {
   authorization: string | undefined;
   userAgent: string | undefined;
@@ -121,6 +225,7 @@ function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | unde
       name,
       description: `mock ${name}`,
       inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
+      ...(TOOL_EXTRAS[name] || {}),
     }));
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
   });
@@ -144,6 +249,7 @@ function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | unde
       if (timer) clearInterval(timer);
     }
     if (name === 'agent_chat') return agentChatResult(args);
+    if (name === 'agent_action') return agentActionResult();
     if (name === 'submit_send' && !args.idempotencyKey) {
       return { content: [{ type: 'text', text: 'idempotencyKey 가 필요합니다' }], isError: true };
     }

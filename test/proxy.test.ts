@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -9,7 +10,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkApiKey, ConfigError, KEY_ISSUE_URL, loadConfig, loadStartupConfig, resolveEndpoint } from '../src/config.js';
 import { createGuideServer } from '../src/guideMode.js';
 import { createProxyServer, REMOTE_TOOL_CALL_TIMEOUT_MS, type ProxyOptions, type ProxyServer } from '../src/proxy.js';
-import { AGENT_CHAT_DATA, AGENT_CHAT_PNG, AGENT_CHAT_TURN_META, CONTRACT_TOOLS, startMockRemote, VALID_KEY, type MockRemote } from './mockRemote.js';
+import {
+  AGENT_ACTION_DATA,
+  AGENT_ACTION_META,
+  AGENT_CHAT_DATA,
+  AGENT_CHAT_PNG,
+  AGENT_CHAT_TURN_META,
+  CONTRACT_TOOLS,
+  PAGE_SIZE,
+  TOOL_EXTRAS,
+  startMockRemote,
+  VALID_KEY,
+  type MockRemote,
+} from './mockRemote.js';
 
 const VERSION = '0.0.0-test';
 // 가입 링크(MCP 유입 표식, client=local). 오픈 리다이렉트가 없는 고정 경로.
@@ -347,6 +360,30 @@ describe('원격 jober MCP 프록시', () => {
     expect(result._meta).toEqual({ 'jober/turn': AGENT_CHAT_TURN_META });
   });
 
+  it('agent_action(2026-12-07 웹 parity 3단계): tools/list 의 outputSchema·_meta(ui.visibility)와 결과의 structuredContent·_meta(jober/action)가 프록시를 지나도 그대로', async () => {
+    const client = await open(remote.url);
+    const { tools } = await client.listTools();
+    expect(tools.slice(0, 2).map((tool) => tool.name)).toEqual(['agent_chat', 'agent_action']);
+    const action = tools.find((tool) => tool.name === 'agent_action');
+    const chat = tools.find((tool) => tool.name === 'agent_chat');
+    expect(action?.outputSchema).toEqual(TOOL_EXTRAS.agent_action?.outputSchema);
+    expect(action?._meta).toEqual({ ui: { visibility: ['model', 'app'] } });
+    expect(chat?.outputSchema).toEqual(TOOL_EXTRAS.agent_chat?.outputSchema);
+    // 2026-12-08 ccg-rev R1 #18: agent_chat 도 같은 가시성(_meta.ui.visibility), 필수 칸은 서버 정본(actionContract.js)과 같은 목록(축약본 아님)
+    expect(chat?._meta).toEqual({ ui: { visibility: ['model', 'app'] } });
+    expect((action?.outputSchema as { required?: string[] })?.required).toEqual(['notice', 'text', 'sessionId', 'campaignUuid', 'choices', 'continueUrl', 'previewUrl', 'previewAttached', 'op', 'ok', 'nextCardVariants']);
+    // SDK 클라이언트 callTool 은 listTools 의 outputSchema 로 structuredContent 를 검증한다(프록시를 지난 결과가 계약을 지킨다)
+    const result = await client.callTool({ name: 'agent_action', arguments: { op: 'RECIPIENTS_PREVIEW', campaignUuid: 'c-1', args: { source: 'FILE' } } });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual(AGENT_ACTION_DATA);
+    expect(result._meta).toEqual({ 'jober/action': AGENT_ACTION_META });
+    const chatResult = await client.callTool({ name: 'agent_chat', arguments: { message: '안녕' } });
+    expect(chatResult.structuredContent).toEqual(AGENT_CHAT_DATA);
+    const forwarded = remote.requests.map((request) => request.body as { method?: string; params?: { name?: string; arguments?: unknown } });
+    expect(forwarded.find((body) => body.method === 'tools/call' && body.params?.name === 'agent_action')?.params?.arguments)
+      .toEqual({ op: 'RECIPIENTS_PREVIEW', campaignUuid: 'c-1', args: { source: 'FILE' } });
+  });
+
   it('원격 tools/call 은 SDK 기본 60초가 아니라 넉넉한 시간(2분)을 기다리고 진행 알림이 오면 다시 센다', async () => {
     expect(REMOTE_TOOL_CALL_TIMEOUT_MS).toBe(120_000);
     // agent_chat 원격 요청 예산 52초 + 망 지연이 SDK 기본 60초에 걸리지 않게
@@ -544,7 +581,7 @@ describe('bin 엔트리(stdio)', () => {
       expect(client.getServerVersion()?.name).toBe('jober-mcp');
       expect(client.getInstructions()).toContain('prepare_send');
       const { tools } = await client.listTools();
-      expect(tools.map((tool) => tool.name)).toEqual(CONTRACT_TOOLS.slice(0, 10));
+      expect(tools.map((tool) => tool.name)).toEqual(CONTRACT_TOOLS.slice(0, PAGE_SIZE));
       const result = await client.callTool({ name: 'convert_message', arguments: { sourceText: '안녕하세요' } });
       expect(result.structuredContent).toEqual({ tool: 'convert_message', echo: { sourceText: '안녕하세요' } });
     } finally {
@@ -565,6 +602,29 @@ describe('bin 엔트리(stdio)', () => {
     expect(run.stderr).toContain('JOBER_API_KEY');
     expect(run.stderr).toContain(KEY_ISSUE_URL);
     expect(run.stderr).toContain('get_started');
+  });
+});
+
+describe('서버 사본 대조 상수(2026-12-08 MCP 웹 parity 3단계 ccg-rev R5 #6)', () => {
+  // jober-api tests/routes/aiAgent/v2/agentParityContract.specs.js 의 같은 상수와 짝. 서버가 INSTRUCTIONS 나 agent_chat·agent_action outputSchema 칸을 바꾸면
+  // 양쪽 상수가 같이 바뀌어야 하고, 한쪽만 고치면 그쪽 테스트가 먼저 깨진다(한쪽만 고쳐도 둘 다 통과하던 사각지대 제거).
+  const INSTRUCTIONS_SHA256 = '164e252866f7287ac40b991246fc0fe0c5166023b90a48531a7dddd541af9ffa';
+  const ACTION_CONTRACT_SHA256 = '21d982932b06f35d638aeeb047f1db5d9ce12036a22fe4433cdeb68f5017677a';
+  const sorted = (list: string[]) => [...list].sort();
+  const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+
+  it('remote-instructions.txt(서버 INSTRUCTIONS 사본) SHA256 이 서버 상수와 같다', () => {
+    const text = readFileSync(new URL('./fixtures/remote-instructions.txt', import.meta.url), 'utf8');
+    expect(sha256(text)).toBe(INSTRUCTIONS_SHA256);
+  });
+
+  it('TOOL_EXTRAS outputSchema(agent_chat·agent_action 칸·필수 칸) SHA256 이 서버 actionContract 상수와 같다', () => {
+    const schemaOf = (name: string) => {
+      const schema = TOOL_EXTRAS[name]?.outputSchema as { properties: Record<string, unknown>; required: string[] };
+      return { properties: sorted(Object.keys(schema.properties)), required: sorted(schema.required) };
+    };
+    const fingerprint = JSON.stringify({ agent_chat: schemaOf('agent_chat'), agent_action: schemaOf('agent_action') });
+    expect(sha256(fingerprint)).toBe(ACTION_CONTRACT_SHA256);
   });
 });
 
@@ -640,11 +700,11 @@ describe('배포 메타데이터', () => {
     expect(readme.indexOf('## English summary')).toBeLessThan(readme.indexOf('## 할 수 있는 일'));
   });
 
-  it('README 는 툴 23개(대화형 기본 agent_chat + 자동화·API 용 22개)와 대화로 만든 발송은 자버 화면에서 사람이 보낸다는 것을 원격 설명과 같게 싣는다', () => {
+  it('README 는 툴 24개(대화형 기본 agent_chat·카드 버튼 agent_action + 자동화·API 용 22개)와 대화로 만든 발송은 자버 화면에서 사람이 보낸다는 것을 원격 설명과 같게 싣는다', () => {
     const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
-    expect(readme).toContain('the 23 tools listed below');
-    expect(readme).not.toContain('the 22 tools listed below');
-    expect(readme).toContain('툴은 23개입니다');
+    expect(readme).toContain('the 24 tools listed below');
+    expect(readme).not.toContain('the 23 tools listed below');
+    expect(readme).toContain('툴은 24개입니다');
     // 원격 tools.js LEGACY_TOOL_NOTE 와 같은 문구
     expect(readme).toContain('[자동화·API 용. 사람과 대화하며 만들 때는 agent_chat(자버 웹과 같은 흐름)]');
     const table = readme.slice(readme.indexOf('## 툴 목록'), readme.indexOf('## 대화형 흐름'));
@@ -652,8 +712,12 @@ describe('배포 메타데이터', () => {
     expect(rows[0]).toMatch(/^\| `agent_chat` \| \*\*대화형 기본 툴\.\*\*/);
     expect(rows[0]).toContain('J_41_23_4_12');
     expect(rows[0]).toContain('continueUrl');
-    // 원격 23개 + 안내 전용 모드의 get_started(로컬)
-    expect(rows.length).toBe(24);
+    // 2026-12-07 웹 parity 3단계: 카드 버튼 agent_action(op 별 scope, 발송·예약 취소는 늘 409)
+    expect(rows[1]).toMatch(/^\| `agent_action` \| \*\*카드 버튼 실행/);
+    expect(rows[1]).toContain('J_41_23_4_12');
+    expect(rows[1]).toContain('jober/action');
+    // 원격 24개 + 안내 전용 모드의 get_started(로컬)
+    expect(rows.length).toBe(25);
     expect(readme).toContain('## 대화형 흐름 (agent_chat, 기본)');
     expect(readme).toContain('## 자동화·API 흐름 (guide 따르기)');
     expect(readme).toContain('[보내기]');
