@@ -255,6 +255,10 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
   // 2026-11-18(P0-4): 원격이 키를 거절(401)하면 안내 전용 모드로 바꾼다(tools/list = get_started 1개). 키를 바꾸려면 다시 시작해야 하므로 되돌리지 않는다.
   let rejection: { problem: KeyProblem; detail: string } | undefined;
   let listChangedSent = false;
+  // 호스트가 원격 툴 목록을 한 번이라도 받았는지. 받은 적이 없으면 키 거절 때 tools/list_changed 를 보내지 않는다(받을 목록이 아직 없다, A3)
+  let toolsListed = false;
+  /** 지금 거절 상태(await 사이에 다른 요청이 바꿀 수 있어 처리기 맨 앞의 확인과 따로 다시 읽는다) */
+  const rejectedNow = (): { problem: KeyProblem; detail: string } | undefined => rejection;
   const gettingStartedUrl = resolveGettingStartedUrl(config.endpoint);
   const mcpb = proxyOptions.mcpb ?? isMcpbInstall();
   const toolCallTimeoutMs = proxyOptions.toolCallTimeoutMs ?? REMOTE_TOOL_CALL_TIMEOUT_MS;
@@ -314,8 +318,9 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       rejection = describeRejection(error, config.apiKey, mcpb);
       proxyOptions.onRejected?.(rejection.detail);
     }
-    // tools/list·tools/call 이 동시에 거절돼도 tools/call 쪽 알림이 빠지지 않게 알림은 따로 한 번
-    if (notify && !listChangedSent) {
+    // tools/list·tools/call 이 동시에 거절돼도 tools/call 쪽 알림이 빠지지 않게 알림은 따로 한 번.
+    // 원격 툴 목록을 아직 받지 않은 호스트(연결 직후 resources/list 가 먼저 401)에는 보내지 않는다(A2 리뷰 2라운드 Gemini #5·Codex medium, A3)
+    if (notify && toolsListed && !listChangedSent) {
       listChangedSent = true;
       void server.sendToolListChanged().catch(() => undefined);
     }
@@ -326,24 +331,32 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     if (rejection) return { tools: [GUIDE_TOOL] };
     try {
       const client = await getRemote();
-      return await client.request({ method: 'tools/list', params: request.params }, ListToolsResultSchema, {
+      const listed = await client.request({ method: 'tools/list', params: request.params }, ListToolsResultSchema, {
         signal: extra.signal,
       });
+      toolsListed = true;
+      return listed;
     } catch (error) {
       if (isRemoteRpcError(error)) throw error;
-      await closeRemote();
+      // 거절은 연결을 닫기 전에 기록한다: 닫으면 같이 떠 있던 요청이 바로 끊기고, 그 요청이 거절 상태를 봐야 안내 모드로 답한다(A3)
       if (isUnauthorized(error)) {
         reject(error, false);
+        await closeRemote();
         return { tools: [GUIDE_TOOL] };
       }
+      await closeRemote();
+      // 같이 돌던 다른 요청이 키 거절로 공유 연결을 닫아 이 요청이 끊겼으면(ConnectionClosed) 오류가 아니라 안내 모드(A3)
+      if (rejectedNow()) return { tools: [GUIDE_TOOL] };
       throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
     }
   });
 
   /**
    * 원격 resources/* 를 그대로 넘기는 공통 처리. 안내 모드(키 거절)에서는 빈 목록·리소스 없음.
-   * 원격이 resources 능력을 선언하지 않았으면(위젯 이전 서버·구버전 연결) 목록은 비우고 읽기는 InvalidParams: 호스트(basic-host 등)가 연결 때 부르는
+   * 원격이 resources 를 모르면(Method not found: 위젯 이전 서버·구버전 연결) 목록은 비우고 읽기는 InvalidParams: 호스트(basic-host 등)가 연결 때 부르는
    * resources/list 가 Method not found 로 연결 전체를 깨지 않게(2026-12-09 4단계 A2).
+   * 원격 initialize 의 resources 능력만 보고 묻지 않으면 배포 과도기(위젯 이전 인스턴스에 먼저 initialize)에 재시작 전까지 위젯이 안 뜨므로(능력 고착),
+   * 능력이 없어도 늘 원격에 묻고 -32601 만 빈 결과로 바꾼다(A2 리뷰 2라운드 Gemini #3-1·Codex medium, A3). 원격은 stateless 라 다음 요청은 새 인스턴스일 수 있다.
    * 키가 거절(401)되면 그 요청부터 안내 모드와 같게: 목록은 빈 목록, 읽기는 InvalidParams(A2 리뷰 1라운드. tools/list 보다 resources/list 를
    * 먼저·같이 부르는 호스트도 첫 응답이 오류가 아니라 안내 모드로 이어지게)
    */
@@ -356,15 +369,18 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
   ): Promise<T> => {
     try {
       const client = await getRemote();
-      if (!client.getServerCapabilities()?.resources) return empty();
       return (await client.request({ method, params: params as Record<string, unknown> | undefined }, schema, { signal })) as T;
     } catch (error) {
+      if (error instanceof McpError && error.code === ErrorCode.MethodNotFound) return empty();
       if (isRemoteRpcError(error)) throw error;
-      await closeRemote();
       if (isUnauthorized(error)) {
         reject(error, true);
+        await closeRemote();
         return empty();
       }
+      await closeRemote();
+      // 같이 돌던 다른 요청이 키 거절로 공유 연결을 닫아 끊겼으면 안내 모드 답(목록은 빈 목록, 읽기는 안내 전용 모드 오류)
+      if (rejectedNow()) return empty();
       throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
     }
   };
@@ -410,11 +426,27 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
         return { content: [{ type: 'text', text: describeToolCallTimeout(request.params.name, toolCallTimeoutMs) }], isError: true };
       }
       if (isRemoteRpcError(error)) throw error;
-      await closeRemote();
       if (isUnauthorized(error)) {
         const { detail } = reject(error, true);
+        await closeRemote();
         return {
           content: [{ type: 'text', text: `${detail} (지금부터 안내 전용 모드: get_started 만 쓸 수 있어요)` }],
+          isError: true,
+        };
+      }
+      await closeRemote();
+      // 같이 돌던 다른 요청이 키 거절로 연결을 닫아 이 호출의 응답을 못 받았다(원격에서는 끝났을 수 있다). 연결 불가가 아니라 거절 사유와 확인 안내(A3)
+      const late = rejectedNow();
+      if (late) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text:
+                `${late.detail} 이 ${request.params.name} 호출의 결과는 받지 못했어요(서버에서는 끝났을 수 있어요). ` +
+                '(지금부터 안내 전용 모드: get_started 만 쓸 수 있어요)',
+            },
+          ],
           isError: true,
         };
       }

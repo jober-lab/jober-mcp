@@ -264,10 +264,18 @@ export interface MockRemote {
    * resources 능력은 있고 목록·템플릿은 비고 읽기는 InvalidParams, 두 툴 _meta 는 가시성만(resourceUri 없음)
    */
   widgetUnavailable: boolean;
+  /** resources/list 응답 지연(ms). 다른 요청이 키 거절로 공유 연결을 닫는 동안 이 요청이 떠 있는 경우 재현(A3) */
+  resourcesDelayMs: number;
   close(): Promise<void>;
 }
 
-function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined; withoutResources: boolean; widgetUnavailable: boolean }): Server {
+function buildServer(mock: {
+  toolDelayMs: number;
+  progressEveryMs: number | undefined;
+  withoutResources: boolean;
+  widgetUnavailable: boolean;
+  resourcesDelayMs: number;
+}): Server {
   const server = new Server(
     { name: 'mock-jober-remote', version: '0.0.0' },
     { capabilities: mock.withoutResources ? { tools: {} } : { tools: {}, resources: {} } },
@@ -289,7 +297,10 @@ function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | unde
   });
   if (!mock.withoutResources) {
     const widget = !mock.widgetUnavailable;
-    server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: widget ? [WIDGET_RESOURCE] : [] }));
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      if (mock.resourcesDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mock.resourcesDelayMs));
+      return { resources: widget ? [WIDGET_RESOURCE] : [] };
+    });
     server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: widget ? [WIDGET_TEMPLATE] : [] }));
     server.setRequestHandler(ReadResourceRequestSchema, (request) => {
       const { uri } = request.params;
@@ -356,6 +367,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     guide: undefined as GuideResponse | undefined,
     withoutResources: false,
     widgetUnavailable: false,
+    resourcesDelayMs: 0,
   };
 
   const httpServer = http.createServer((req, res) => {

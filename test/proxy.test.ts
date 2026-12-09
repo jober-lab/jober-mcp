@@ -465,18 +465,84 @@ describe('원격 jober MCP 프록시', () => {
     expect(remoteCapabilitiesOf({ extensions: { 'io.modelcontextprotocol/ui': 'yes' } })).toEqual({});
   });
 
-  it('원격이 resources 능력을 선언하지 않으면(위젯 이전 서버) 목록은 비고 읽기는 InvalidParams 다(호스트 연결이 Method not found 로 깨지지 않게)', async () => {
+  it('원격이 resources 를 모르면(위젯 이전 서버, Method not found) 목록은 비고 읽기는 InvalidParams 다(호스트 연결이 Method not found 로 깨지지 않게)', async () => {
     remote.withoutResources = true;
     const client = await open(remote.url);
     expect(client.getServerCapabilities()?.resources).toEqual({});
     expect((await client.listResources()).resources).toEqual([]);
     expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
     await expect(client.readResource({ uri: WIDGET_RESOURCE.uri })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
-    // 원격에는 resources/* 를 보내지 않는다
+    // A3: 능력이 없어도 원격에 묻고(-32601 을 빈 결과로) 능력에 고착하지 않는다
     const methods = remote.requests.map((request) => (request.body as { method?: string }).method);
-    expect(methods.filter((method) => method?.startsWith('resources/'))).toEqual([]);
+    expect(methods.filter((method) => method?.startsWith('resources/'))).toEqual(['resources/list', 'resources/templates/list', 'resources/read']);
     // 툴은 그대로 쓴다
     expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+  });
+
+  // A3(A2 리뷰 2라운드 Gemini #3-1·Codex medium): 배포 과도기에 위젯 이전 인스턴스에 먼저 initialize 해도, 다음 요청이 위젯 인스턴스로 가면 위젯이 뜬다
+  it('[A3] 처음 붙은 원격 인스턴스에 resources 능력이 없어도 재시작 없이 다음 요청부터 원격 위젯 목록·읽기를 넘긴다(능력 고착 없음)', async () => {
+    remote.withoutResources = true;
+    const client = await open(remote.url);
+    expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+    expect((await client.listResources()).resources).toEqual([]);
+    // 같은 원격 연결(initialize 다시 안 함)에서 다음 요청은 위젯을 아는 인스턴스로
+    remote.withoutResources = false;
+    expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
+    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([WIDGET_TEMPLATE]);
+    expect((await client.readResource({ uri: WIDGET_URI })).contents[0]).toMatchObject({ uri: WIDGET_URI, text: WIDGET_HTML });
+    const initializes = remote.requests.filter((request) => (request.body as { method?: string }).method === 'initialize');
+    expect(initializes).toHaveLength(1);
+  });
+
+  // A3(A2 리뷰 2라운드 Gemini #5·Codex medium): 한 요청이 키 거절(401)로 공유 연결을 닫아도 같이 떠 있던 목록 요청은 -32603 이 아니라 안내 모드 답
+  it('[A3] 사용 중 키가 거절되면 같이 떠 있던 resources/list 는 연결 끊김 오류가 아니라 빈 목록(안내 모드), 거절은 한 번·알림도 한 번', async () => {
+    const client = await open(remote.url);
+    let changed = 0;
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      changed += 1;
+    });
+    expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+    remote.resourcesDelayMs = 400;
+    const pendingList = client.listResources();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    remote.forceStatus = 401;
+    remote.forceBody = { error: 'invalid_token', jober: { reason: 'API_KEY_INVALID' } };
+    const called = await client.callTool({ name: 'list_campaigns', arguments: {} });
+    expect(called.isError).toBe(true);
+    expect(firstText(called)).toContain('안내 전용 모드');
+    expect((await pendingList).resources).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(changed).toBe(1);
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
+  });
+
+  it('[A3] 사용 중 키가 거절되면 같이 떠 있던 tools/call 은 연결 불가 안내가 아니라 거절 사유 + 결과를 못 받았다는 안내(안내 모드)', async () => {
+    const client = await open(remote.url);
+    expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+    remote.toolDelayMs = 400;
+    const pendingCall = client.callTool({ name: 'agent_chat', arguments: { message: '휴강 안내' } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    remote.forceStatus = 401;
+    remote.forceBody = { error: 'invalid_token', jober: { reason: 'API_KEY_INVALID' } };
+    expect((await client.listResources()).resources).toEqual([]);
+    const result = await pendingCall;
+    expect(result.isError).toBe(true);
+    expect(firstText(result)).toContain('agent_chat 호출의 결과는 받지 못했어요');
+    expect(firstText(result)).toContain('안내 전용 모드');
+    expect(firstText(result)).not.toContain('연결할 수 없습니다');
+  });
+
+  it('[A3] 연결 직후 resources/list 가 먼저 401 이면(툴 목록을 받기 전) tools/list_changed 를 보내지 않는다', async () => {
+    const wrongKey = `jbr_live_${'W'.repeat(32)}`;
+    const client = await open(remote.url, wrongKey, { guide: { timeoutMs: 500 } });
+    let changed = 0;
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      changed += 1;
+    });
+    expect((await client.listResources()).resources).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(changed).toBe(0);
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
   });
 
   it('키가 거절되면 resources/list 를 먼저 불러도 첫 응답부터 빈 목록이고 이어서 안내 모드(get_started), 읽기는 InvalidParams(안내 전용 모드)', async () => {
