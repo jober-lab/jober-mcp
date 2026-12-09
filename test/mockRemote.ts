@@ -45,6 +45,9 @@ export const CONTRACT_TOOLS = [
   'list_campaigns',
 ];
 
+// 원격이 annotations.readOnlyHint true 로 알리는 조회 툴(jober-api routes/mcp/tools.js, A3a 리뷰 2라운드: 결과를 못 받으면 다시 시도 안내)
+export const READ_ONLY_TOOLS = ['get_send_readiness', 'list_templates', 'list_surveys', 'get_job', 'preview_recipients', 'get_campaign_results', 'list_campaigns'];
+
 // tools/list 한 페이지 크기(24개를 두 페이지로: 커서 통과를 그대로 검증한다)
 export const PAGE_SIZE = 12;
 
@@ -241,6 +244,8 @@ export interface MethodFailure {
   body?: unknown;
   /** true 면 200 응답 본문을 보내다가 연결을 끊는다(3.1MB resources/read 도중 끊김 재현) */
   cut?: boolean;
+  /** status 응답을 이만큼 늦게 보낸다(늦게 온 401 재현, A3a 리뷰 2라운드) */
+  delayMs?: number;
 }
 
 export interface GuideResponse {
@@ -281,6 +286,10 @@ export interface MockRemote {
   toolsListDelayMs: number;
   /** 메서드별 실패(키 = JSON-RPC method). forceStatus 보다 뒤에 본다 */
   methodFailures: Record<string, MethodFailure>;
+  /** initialize 응답 지연(ms). 새 연결을 맺는 사이 옛 연결에 늦은 401 이 오는 경합 재현(A3a 리뷰 2라운드) */
+  initializeDelayMs: number;
+  /** 응답을 다 보내기 전에 클라이언트가 끊은 요청의 JSON-RPC method(중계기가 실제 HTTP 요청을 취소했는지, A3a 리뷰 2라운드) */
+  abortedMethods: string[];
   close(): Promise<void>;
 }
 
@@ -305,6 +314,7 @@ function buildServer(mock: {
         name,
         description: `mock ${name}`,
         inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
+        ...(READ_ONLY_TOOLS.includes(name) ? { annotations: { readOnlyHint: true } } : {}),
         ...extras,
         // 위젯 검사 실패 인스턴스·위젯 이전 서버: 가시성만(resourceUri 없음, A3a 리뷰 1라운드 Codex medium: 위젯 이전 서버 툴 목록에도 주소가 없다)
         ...((mock.widgetUnavailable || mock.withoutResources) && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
@@ -387,7 +397,9 @@ export async function startMockRemote(): Promise<MockRemote> {
     resourcesDelayMs: 0,
     toolsListDelayMs: 0,
     methodFailures: {} as Record<string, MethodFailure>,
+    initializeDelayMs: 0,
   };
+  const abortedMethods: string[] = [];
 
   const httpServer = http.createServer((req, res) => {
     void (async () => {
@@ -423,6 +435,12 @@ export async function startMockRemote(): Promise<MockRemote> {
         return;
       }
       const method = (body as { method?: unknown } | null)?.method;
+      if (typeof method === 'string') {
+        res.on('close', () => {
+          if (!res.writableFinished) abortedMethods.push(method);
+        });
+      }
+      if (method === 'initialize' && mock.initializeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mock.initializeDelayMs));
       const failure = typeof method === 'string' ? mock.methodFailures[method] : undefined;
       if (failure?.cut) {
         // 큰 본문을 보내다 끊긴 응답(Content-Length 보다 적게 보내고 소켓을 닫는다)
@@ -432,6 +450,7 @@ export async function startMockRemote(): Promise<MockRemote> {
         return;
       }
       if (failure?.status) {
+        if (failure.delayMs) await new Promise((resolve) => setTimeout(resolve, failure.delayMs));
         res.writeHead(failure.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(failure.body ?? { message: 'mock method failure' }));
         return;
       }
@@ -465,6 +484,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     url: `http://127.0.0.1:${port}`,
     requests,
     guideRequests,
+    abortedMethods,
     close: () =>
       new Promise<void>((resolve) => {
         httpServer.closeAllConnections();

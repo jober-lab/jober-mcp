@@ -9,7 +9,15 @@ import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelco
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkApiKey, ConfigError, KEY_ISSUE_URL, loadConfig, loadStartupConfig, resolveEndpoint, widgetOffOf } from '../src/config.js';
 import { createGuideServer } from '../src/guideMode.js';
-import { createProxyServer, remoteCapabilitiesOf, REMOTE_TOOL_CALL_TIMEOUT_MS, type ProxyOptions, type ProxyServer } from '../src/proxy.js';
+import {
+  createProxyServer,
+  describeRemoteError,
+  mayHaveRun,
+  remoteCapabilitiesOf,
+  REMOTE_TOOL_CALL_TIMEOUT_MS,
+  type ProxyOptions,
+  type ProxyServer,
+} from '../src/proxy.js';
 import {
   AGENT_ACTION_DATA,
   AGENT_ACTION_META,
@@ -902,6 +910,189 @@ describe('원격 jober MCP 프록시', () => {
       expect(result.isError).toBe(true);
       expect(firstText(result)).toContain('HTTP 429');
       expect(firstText(result)).not.toContain('실행됐을 수 있으니');
+    });
+  });
+
+  describe('[A3a-r2] 처리기 누적·실제 요청 취소·늦은 401·배포 과도기(2026-12-10 A3a 리뷰 2라운드)', () => {
+    const methodsOf = () => remote.requests.map((request) => (request.body as { method?: string }).method);
+    const countOf = (method: string) => methodsOf().filter((name) => name === method).length;
+    const waitFor = async (condition: () => boolean, timeoutMs = 2_000) => {
+      const until = Date.now() + timeoutMs;
+      while (!condition() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+      return condition();
+    };
+    type Handlers = { _responseHandlers: Map<unknown, unknown>; _progressHandlers: Map<unknown, unknown>; _timeoutInfo: Map<unknown, unknown> };
+
+    // 세 채널 공통(0.9.0 게시 전 필수): SDK 는 HTTP 오류 때 타이머만 지우고 응답·진행 처리기를 남긴다. 연결을 닫지 않게 된 뒤로 오류마다 쌓였다(429 50번 → 50개)
+    it('HTTP 오류(429·403·503)가 50번 나도 원격 Client 의 응답·진행 처리기가 남지 않고, 같은 연결을 계속 쓰며 취소 알림도 원격에 보내지 않는다', async () => {
+      const connect = vi.spyOn(Client.prototype, 'connect');
+      try {
+        const client = await open(remote.url);
+        expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+        const statuses = [429, 403, 503];
+        for (let i = 0; i < 50; i += 1) {
+          const status = statuses[i % statuses.length] as number;
+          remote.methodFailures['tools/call'] = { status };
+          remote.methodFailures['resources/list'] = { status };
+          // 진행 알림을 받는 호출(progressToken)이라 진행 처리기도 걸린다
+          const failed = await client.callTool({ name: 'agent_chat', arguments: { message: `${i}` } }, undefined, { onprogress: () => undefined });
+          expect(failed.isError).toBe(true);
+          await expect(client.listResources()).rejects.toMatchObject({ code: ErrorCode.InternalError });
+        }
+        remote.methodFailures = {};
+        expect((await client.callTool({ name: 'agent_chat', arguments: { message: '정상' } })).isError).toBeFalsy();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const remotes = connect.mock.contexts.filter((context) => context !== client) as unknown as Handlers[];
+        expect(remotes).toHaveLength(1);
+        const [remoteClient] = remotes as [Handlers];
+        expect(remoteClient._responseHandlers.size).toBe(0);
+        expect(remoteClient._progressHandlers.size).toBe(0);
+        expect(remoteClient._timeoutInfo.size).toBe(0);
+        expect(countOf('initialize')).toBe(1);
+        expect(countOf('tools/call')).toBe(51);
+        // 끝난 요청의 처리기를 지울 때 SDK 가 내는 취소 알림은 원격에 보내지 않는다(429 뒤에 요청을 더 보내지 않음)
+        expect(countOf('notifications/cancelled')).toBe(0);
+      } finally {
+        connect.mockRestore();
+      }
+    });
+
+    // Codex medium: 응답이 멈춰 SDK 요청 시간이 지나도 원래 HTTP 요청이 살아 있었다(취소 알림만 보내고 소켓·서버 작업은 그대로)
+    it('원격 응답이 시간 안에 안 오면 원래 HTTP 요청을 실제로 끊고(취소 알림 1번), 같은 연결의 다른 요청은 정상, 안내는 확인 문구 그대로', async () => {
+      remote.toolDelayMs = 700;
+      const client = await open(remote.url, undefined, { toolCallTimeoutMs: 300 });
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      const late = client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
+      const result = await late;
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('시간 초과');
+      expect(firstText(result)).toContain('같은 요청을 바로 다시 보내지 말고');
+      expect(await waitFor(() => remote.abortedMethods.includes('tools/call'))).toBe(true);
+      expect(countOf('notifications/cancelled')).toBe(1);
+      // 같은 연결로 계속(다시 initialize 하지 않음), 재시도 없음
+      remote.toolDelayMs = 0;
+      expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBeFalsy();
+      expect(countOf('initialize')).toBe(1);
+      expect(countOf('tools/call')).toBe(2);
+    });
+
+    it('호스트가 tools/call 을 취소하면 원래 HTTP 요청도 끊는다(취소 알림도 원격에 전달)', async () => {
+      remote.toolDelayMs = 700;
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      const controller = new AbortController();
+      const cancelled = client.callTool({ name: 'agent_chat', arguments: { message: '취소' } }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      controller.abort('user cancelled');
+      expect(await cancelled).toBeDefined();
+      expect(await waitFor(() => remote.abortedMethods.includes('tools/call'))).toBe(true);
+      expect(await waitFor(() => countOf('notifications/cancelled') === 1)).toBe(true);
+    });
+
+    // Codex·Gemini low: 옛 연결에 늦게 온 401 과 새 연결 initialize 경합. 새 연결을 기다리던 요청이 거절 뒤에도 원격에 한 번 더 나가던 것
+    it('새 연결을 맺는 사이 옛 연결에 늦은 401 이 오면, 그 연결을 기다리던 tools/call 은 보내지 않고 안내 모드로 답한다', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      // 옛 연결(C1): resources/list 가 300ms 뒤 401
+      remote.methodFailures['resources/list'] = { status: 401, delayMs: 300, body: { error: 'invalid_token', jober: { reason: 'API_KEY_INVALID' } } };
+      const lateRejected = client.listResources();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      // C1 을 은퇴시키는 도중 끊김 → 다음 요청은 새 연결(C2), initialize 500ms
+      remote.methodFailures['resources/read'] = { cut: true };
+      await expect(client.readResource({ uri: WIDGET_URI })).rejects.toMatchObject({ code: ErrorCode.InternalError });
+      remote.initializeDelayMs = 500;
+      const waiting = client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-race' } });
+      expect((await lateRejected).resources).toEqual([]);
+      const result = await waiting;
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('안내 전용 모드');
+      expect(firstText(result)).not.toContain('결과는 받지 못했어요');
+      expect(countOf('tools/call')).toBe(0);
+      expect(countOf('initialize')).toBe(2);
+    });
+
+    // Claude low: 400(프로토콜 버전 거절 등)은 연결 상태 문제일 수 있어 다음 요청은 다시 initialize 한다
+    it('HTTP 400 뒤 다음 요청은 새로 연결(initialize)해 회복한다', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.methodFailures['tools/call'] = { status: 400, body: { error: 'Bad Request: Unsupported protocol version' } };
+      expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBe(true);
+      remote.methodFailures = {};
+      expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBeFalsy();
+      expect(countOf('initialize')).toBe(2);
+    });
+
+    // Claude low: 조회 툴(readOnlyHint)은 결과를 못 받아도 다시 불러도 안전하다. 부작용이 있는 툴만 확인 안내
+    it('조회 툴이 503 이면 다시 시도 안내, 발송 툴은 실행 여부 확인 안내(원격 annotations.readOnlyHint 기준)', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      // get_job 은 둘째 페이지(PAGE_SIZE 12)
+      expect((await client.listTools({ cursor: 'page2' })).tools.map((tool) => tool.name)).toContain('get_job');
+      remote.methodFailures['tools/call'] = { status: 503 };
+      const read = await client.callTool({ name: 'get_job', arguments: {} });
+      expect(firstText(read)).toContain('HTTP 503');
+      expect(firstText(read)).toContain('조회 툴이라 다시 불러도');
+      expect(firstText(read)).not.toContain('바로 다시 보내지 말고');
+      const send = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(firstText(send)).toContain('바로 다시 보내지 말고');
+      expect(firstText(send)).not.toContain('조회 툴이라');
+    });
+
+    // Codex medium(1라운드 이월): 혼합 배포 중 첫 tools/list 가 위젯 이전 인스턴스에 닿은 호스트의 자동 복구
+    it('호스트에 준 툴 목록에 위젯 주소가 없었는데 원격 resources/list 가 위젯을 돌려주면 tools/list_changed 를 한 번 보내고, 다시 읽은 목록에는 주소가 있다', async () => {
+      remote.withoutResources = true;
+      const client = await open(remote.url);
+      let changed = 0;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      expect((await client.listTools()).tools.some((tool) => (tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri)).toBe(false);
+      expect((await client.listResources()).resources).toEqual([]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(changed).toBe(0);
+      remote.withoutResources = false;
+      expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
+      expect(await waitFor(() => changed === 1)).toBe(true);
+      const relisted = await client.listTools();
+      expect(relisted.tools.find((tool) => tool.name === 'agent_chat')?._meta).toEqual({ ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } });
+      await client.listResources();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(changed).toBe(1);
+    });
+
+    it('처음부터 툴 목록에 위젯 주소가 있거나 위젯을 끈 중계기(JOBER_WIDGET=off)면 tools/list_changed 를 보내지 않는다', async () => {
+      const client = await open(remote.url);
+      let changed = 0;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      await client.listTools();
+      await client.listResources();
+      const off = createProxyServer(loadConfig({ JOBER_API_BASE: remote.url, JOBER_API_KEY: VALID_KEY, JOBER_WIDGET: 'off' }), VERSION);
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await off.server.connect(serverTransport);
+      const offClient = new Client({ name: 'local-test-client', version: '0.0.0' });
+      await offClient.connect(clientTransport);
+      opened.push({ client: offClient, proxy: off });
+      offClient.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      remote.withoutResources = true;
+      await offClient.listTools();
+      remote.withoutResources = false;
+      await offClient.listResources();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(changed).toBe(0);
+    });
+
+    it('연결 시간 초과(UND_ERR_CONNECT_TIMEOUT)는 서버에 닿지 않은 실패, 응답 형식 오류(ZodError)는 연결 끊김이 아니다', () => {
+      const connectTimeout = new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+      expect(mayHaveRun(connectTimeout)).toBe(false);
+      const shape = Object.assign(new Error('invalid result'), { name: 'ZodError' });
+      expect(describeRemoteError(shape, new URL('https://api.jober.io/mcp'))).toContain('응답 형식');
+      expect(describeRemoteError(shape, new URL('https://api.jober.io/mcp'))).not.toContain('연결할 수 없습니다');
     });
   });
 });
