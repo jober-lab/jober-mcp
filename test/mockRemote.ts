@@ -105,6 +105,17 @@ export const WIDGET_RESOURCE = {
   },
 };
 export const WIDGET_HTML = '<!doctype html><html><body><div id="root">mock widget</div></body></html>';
+// 옛 빌드 주소 템플릿(jober-api agentCard.js registerWidgetResource, A2 리뷰 1라운드 A2-2): templates/list 에만 싣고, 16진수 8자 주소로 읽으면 지금 위젯을 그 주소로 돌려준다
+export const WIDGET_TEMPLATE = {
+  name: 'jober-agent-card-builds',
+  uriTemplate: 'ui://jober/agent-card.v{hash}',
+  title: WIDGET_RESOURCE.title,
+  description: '이전 빌드 주소(배포 중·툴 목록을 캐시한 호스트)로 읽어도 지금 위젯을 돌려준다',
+  mimeType: WIDGET_RESOURCE.mimeType,
+  _meta: WIDGET_RESOURCE._meta,
+};
+export const WIDGET_OLD_URI = 'ui://jober/agent-card.v00000000';
+const WIDGET_BUILD_URI = /^ui:\/\/jober\/agent-card\.v[0-9a-f]{8}$/;
 
 export function agentChatResult(args: Record<string, unknown>) {
   return {
@@ -248,30 +259,42 @@ export interface MockRemote {
   guideRequests: Array<{ url: string; authorization: string | undefined }>;
   /** true 면 resources 능력·핸들러 없이 뜬다(위젯 이전 원격 서버 재현) */
   withoutResources: boolean;
+  /**
+   * true 면 위젯 검사에 실패한 jober-api 인스턴스(agentCard.js registerEmptyResources, A2 리뷰 2라운드)를 재현한다:
+   * resources 능력은 있고 목록·템플릿은 비고 읽기는 InvalidParams, 두 툴 _meta 는 가시성만(resourceUri 없음)
+   */
+  widgetUnavailable: boolean;
   close(): Promise<void>;
 }
 
-function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined; withoutResources: boolean }): Server {
+function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined; withoutResources: boolean; widgetUnavailable: boolean }): Server {
   const server = new Server(
     { name: 'mock-jober-remote', version: '0.0.0' },
     { capabilities: mock.withoutResources ? { tools: {} } : { tools: {}, resources: {} } },
   );
   server.setRequestHandler(ListToolsRequestSchema, (request) => {
     const start = request.params?.cursor === 'page2' ? PAGE_SIZE : 0;
-    const tools = CONTRACT_TOOLS.slice(start, start + PAGE_SIZE).map((name) => ({
-      name,
-      description: `mock ${name}`,
-      inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
-      ...(TOOL_EXTRAS[name] || {}),
-    }));
+    const tools = CONTRACT_TOOLS.slice(start, start + PAGE_SIZE).map((name) => {
+      const extras = TOOL_EXTRAS[name] || {};
+      return {
+        name,
+        description: `mock ${name}`,
+        inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
+        ...extras,
+        // 위젯 검사 실패 인스턴스: 가시성만(위젯 이전 값)
+        ...(mock.widgetUnavailable && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
+      };
+    });
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
   });
   if (!mock.withoutResources) {
-    server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [WIDGET_RESOURCE] }));
-    server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
+    const widget = !mock.widgetUnavailable;
+    server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: widget ? [WIDGET_RESOURCE] : [] }));
+    server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: widget ? [WIDGET_TEMPLATE] : [] }));
     server.setRequestHandler(ReadResourceRequestSchema, (request) => {
-      if (request.params.uri !== WIDGET_RESOURCE.uri) throw new McpError(ErrorCode.InvalidParams, `Unknown resource: ${request.params.uri}`);
-      return { contents: [{ uri: WIDGET_RESOURCE.uri, mimeType: WIDGET_RESOURCE.mimeType, text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }] };
+      const { uri } = request.params;
+      if (!widget || !WIDGET_BUILD_URI.test(uri)) throw new McpError(ErrorCode.InvalidParams, `Resource ${uri} not found`);
+      return { contents: [{ uri, mimeType: WIDGET_RESOURCE.mimeType, text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }] };
     });
   }
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -332,6 +355,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     progressEveryMs: undefined as number | undefined,
     guide: undefined as GuideResponse | undefined,
     withoutResources: false,
+    widgetUnavailable: false,
   };
 
   const httpServer = http.createServer((req, res) => {

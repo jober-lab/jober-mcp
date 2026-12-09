@@ -16,13 +16,16 @@ import {
   AGENT_CHAT_DATA,
   AGENT_CHAT_PNG,
   AGENT_CHAT_TURN_META,
+  agentChatResult,
   CONTRACT_TOOLS,
   PAGE_SIZE,
   TOOL_EXTRAS,
   startMockRemote,
   VALID_KEY,
   WIDGET_HTML,
+  WIDGET_OLD_URI,
   WIDGET_RESOURCE,
+  WIDGET_TEMPLATE,
   WIDGET_URI,
   type MockRemote,
 } from './mockRemote.js';
@@ -393,13 +396,42 @@ describe('원격 jober MCP 프록시', () => {
     expect(client.getServerCapabilities()?.resources).toEqual({});
     const listed = await client.listResources();
     expect(listed.resources).toEqual([WIDGET_RESOURCE]);
+    // 옛 빌드 주소 템플릿(A2-2)도 _meta.ui 까지 그대로(A2 리뷰 2라운드 Gemini medium: 비어 있지 않은 템플릿 중계)
     const templates = await client.listResourceTemplates();
-    expect(templates.resourceTemplates).toEqual([]);
+    expect(templates.resourceTemplates).toEqual([WIDGET_TEMPLATE]);
     const read = await client.readResource({ uri: WIDGET_RESOURCE.uri });
     expect(read.contents).toEqual([{ uri: WIDGET_RESOURCE.uri, mimeType: 'text/html;profile=mcp-app', text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }]);
     const forwarded = remote.requests.map((request) => request.body as { method?: string; params?: unknown });
     expect(forwarded.find((body) => body.method === 'resources/read')?.params).toEqual({ uri: WIDGET_RESOURCE.uri });
+    // 옛 빌드 주소로 읽어도 원격이 돌려준 그 주소·본문·_meta 그대로
+    const old = await client.readResource({ uri: WIDGET_OLD_URI });
+    expect(old.contents).toEqual([{ uri: WIDGET_OLD_URI, mimeType: 'text/html;profile=mcp-app', text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }]);
     await expect(client.readResource({ uri: 'ui://jober/none' })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+  });
+
+  // A2 리뷰 2라운드 Codex high: 원격 인스턴스의 위젯 검사가 실패해도 연결 전체는 열린다. 참조 호스트(ext-apps basic-host)처럼
+  // tools/list → resources/list 순서로 붙고, 위젯 칸(resources·resourceUri)만 빠지고 agent_chat 글·이미지·structuredContent 는 그대로
+  it('원격 위젯 검사 실패(빈 resources): 호스트 연결 순서(tools/list → resources/list)가 성공하고 위젯 칸만 빠지며 agent_chat 글 폴백은 그대로', async () => {
+    remote.widgetUnavailable = true;
+    const client = await open(remote.url);
+    const page1 = await client.listTools();
+    const page2 = await client.listTools({ cursor: page1.nextCursor });
+    const tools = [...page1.tools, ...page2.tools];
+    expect(tools.length).toBe(CONTRACT_TOOLS.length);
+    expect(tools.filter((tool) => tool._meta).map((tool) => [tool.name, tool._meta])).toEqual([
+      ['agent_chat', { ui: { visibility: ['model', 'app'] } }],
+      ['agent_action', { ui: { visibility: ['model', 'app'] } }],
+    ]);
+    expect(client.getServerCapabilities()?.resources).toEqual({});
+    expect((await client.listResources()).resources).toEqual([]);
+    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+    await expect(client.readResource({ uri: WIDGET_RESOURCE.uri })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    // 원격이 resources 능력을 선언했으니 프록시는 원격에 물어 본 결과를 넘긴다(빈 목록을 스스로 만들지 않는다)
+    const methods = remote.requests.map((request) => (request.body as { method?: string }).method);
+    expect(methods).toEqual(expect.arrayContaining(['resources/list', 'resources/templates/list', 'resources/read']));
+    const result = await client.callTool({ name: 'agent_chat', arguments: { message: '휴강 안내 보내 줘' } });
+    expect(result.isError).not.toBe(true);
+    expect(result).toEqual(agentChatResult({ message: '휴강 안내 보내 줘' }));
   });
 
   /** 호스트 능력을 정해 프록시에 붙이고, 원격 initialize 에 넘어간 클라이언트 능력을 돌려준다 */
