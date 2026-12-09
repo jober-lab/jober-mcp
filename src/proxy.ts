@@ -15,7 +15,12 @@ import {
   McpError,
   ReadResourceRequestSchema,
   ReadResourceResultSchema,
+  type CallToolRequest,
+  type CallToolResult,
+  type ServerNotification,
+  type ServerRequest,
 } from '@modelcontextprotocol/sdk/types.js';
+import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import {
   describeKeyProblem,
   isAccessToken,
@@ -94,9 +99,13 @@ export function describeToolCallTimeout(toolName: string, timeoutMs: number): st
 /** 요청이 서버에 닿기 전에 실패한 전송 오류 코드(연결 거부·주소 없음·연결 시간 초과, A3a 리뷰 2라운드 Claude low) */
 const NOT_DELIVERED_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
 
-/** 원격 응답은 받았지만 결과 모양 검사(zod)에 실패했는지. 연결 문제가 아니다(A3a 리뷰 2라운드 Claude low) */
-function isResponseShapeError(error: unknown): boolean {
-  return error instanceof Error && error.name === 'ZodError';
+/**
+ * 원격 응답은 받았지만 결과 모양 검사(zod)에 실패했는지. 연결 문제가 아니다(A3a 리뷰 2라운드 Claude low).
+ * 이름이 아니라 구조(issues 배열)로 본다: SDK 1.32.2 Protocol.request 의 safeParse(zod v4 core)가 던지는 오류 이름은 'ZodError' 가 아니라
+ * '$ZodError' 라 이름 비교로는 잡히지 않았다(A3a 리뷰 3라운드 Claude medium)
+ */
+export function isResponseShapeError(error: unknown): boolean {
+  return error instanceof Error && Array.isArray((error as { issues?: unknown }).issues);
 }
 
 /** 다시 initialize 하면 회복할 수 있는 HTTP 오류(400 프로토콜 버전·잘못된 요청, 404 주소. A3a 리뷰 2라운드 Claude low) */
@@ -145,9 +154,43 @@ export function describeUnknownOutcome(toolName: string): string {
   );
 }
 
-/** 조회 툴(원격 tools/list annotations.readOnlyHint)의 결과를 못 받았을 때: 다시 불러도 서버 상태가 바뀌지 않는다(A3a 리뷰 2라운드 Claude low) */
+/**
+ * 조회 툴(원격 tools/list annotations.readOnlyHint)의 결과를 못 받았을 때: 다시 불러도 발송·수정이 겹치지 않는다(A3a 리뷰 2라운드 Claude low).
+ * '서버 상태가 바뀌지 않는다'고 단정하지 않는다: get_job 은 기한이 지난 진행 중 작업을 조회 때 정리한다(A3a 리뷰 3라운드 Codex low)
+ */
 export function describeReadOnlyRetry(toolName: string): string {
-  return `${toolName} 은(는) 조회 툴이라 다시 불러도 서버 상태가 바뀌지 않아요. 잠시 후 다시 시도하세요. / ${toolName} is read-only, so it is safe to retry shortly.`;
+  return (
+    `${toolName} 은(는) 조회 툴이라 다시 불러도 발송·수정이 겹치지 않아요. 잠시 후 다시 조회해 주세요. / ` +
+    `${toolName} is a read-only lookup; calling it again will not send or change anything twice. Please query again shortly.`
+  );
+}
+
+/** 조회 툴이 시간 안에 답하지 않았을 때(A3a 리뷰 3라운드 Codex·Claude·Gemini low: 발송 툴의 확인 안내 대신 다시 조회 안내) */
+export function describeReadOnlyTimeout(toolName: string, timeoutMs: number): string {
+  const seconds = Math.round(timeoutMs / 1000);
+  return `원격 jober MCP 가 ${seconds}초 안에 ${toolName} 결과를 주지 않았어요(시간 초과). ${describeReadOnlyRetry(toolName)}`;
+}
+
+/** 원격 연결(initialize)이 시간 안에 끝나지 않아 툴 호출을 보내지 않았을 때(A3a 리뷰 3라운드 Codex low: 실행됐을 수 있다고 하지 않는다) */
+export function describeConnectTimeout(toolName: string): string {
+  return (
+    `원격 jober MCP 연결(initialize)이 시간 안에 끝나지 않아 ${toolName} 을(를) 보내지 않았어요(서버에서 실행되지 않음). 잠시 후 다시 시도하세요. / ` +
+    `Connecting to the remote Jober MCP timed out, so ${toolName} was not sent. Retry shortly.`
+  );
+}
+
+/**
+ * 호스트(AI 도구)가 원격에 이미 보낸 tools/call 을 취소했을 때, 다음 tools/call 결과 앞에 한 번 붙이는 안내(A3a 리뷰 3라운드 Codex medium·Claude low).
+ * MCP 규칙상 취소된 요청에는 응답을 보내지 않으므로(SDK 도 보내지 않음) 그 호출의 결과로는 '실행됐을 수 있다'를 알릴 수 없다.
+ * 원격은 이미 시작한 발송·대화를 취소로 되돌리지 않는다(연결이 끊겨도 끝까지 실행될 수 있음).
+ */
+export function describeCancelledAfterSend(toolNames: string[]): string {
+  const names = toolNames.join('·');
+  return (
+    `[확인 필요] 직전에 취소한 ${names} 요청은 원격에 이미 보낸 뒤라 서버에서 실행됐을 수 있어요(취소해도 이미 시작된 발송·대화는 되돌려지지 않아요). ` +
+    '같은 요청을 다시 보내기 전에 먼저 확인하세요(발송·예약이면 get_campaign·list_campaigns, 대화면 자버 웹 /ai/agent 대화 목록. submit_send 를 다시 부를 때는 같은 idempotencyKey). / ' +
+    `The cancelled ${names} request had already been sent and may have run on the server; check its state before retrying.`
+  );
 }
 
 /** 원격이 JSON-RPC 오류로 응답한 경우(툴 인자 오류 등). 그대로 전달한다. */
@@ -300,6 +343,8 @@ export interface ProxyOptions {
   mcpb?: boolean;
   /** 원격 tools/call 대기 시간(ms, 기본 REMOTE_TOOL_CALL_TIMEOUT_MS). 테스트에서 줄여 쓴다. */
   toolCallTimeoutMs?: number;
+  /** 원격 연결(initialize) 대기 시간(ms, 기본 SDK 60초). 테스트에서 줄여 쓴다. */
+  connectTimeoutMs?: number;
 }
 
 export interface ProxyServer {
@@ -313,6 +358,8 @@ export interface ProxyServer {
  * 원격 연결은 첫 요청 때 맺는다. 요청 하나가 실패해도 같이 떠 있는 요청은 끊지 않는다(키 거절·전송 오류면 다음 요청부터 새 연결, withRemote).
  * 부작용이 있는 툴(submit_send 등)이 중복 실행되지 않도록 실패한 호출은 자동 재시도하지 않는다.
  */
+type ToolCallExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+
 /** 원격 연결 하나(공유 Client)와 그 위에 떠 있는 요청 수 */
 interface RemoteConnection {
   client: Promise<Client>;
@@ -324,6 +371,9 @@ interface RemoteConnection {
   closed: boolean;
 }
 
+/** 배포 과도기 위젯 알림(tools/list_changed) 최대 횟수(중계기 프로세스당) */
+const WIDGET_NUDGE_MAX = 3;
+
 export function createProxyServer(config: ProxyConfig, version: string, proxyOptions: ProxyOptions = {}): ProxyServer {
   let remote: RemoteConnection | undefined;
   const connections = new Set<RemoteConnection>();
@@ -334,11 +384,14 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
   let toolsListed = false;
   // 원격 tools/list 가 조회 툴(annotations.readOnlyHint true)로 알린 이름(결과를 못 받았을 때 다시 시도 안내, A3a 리뷰 2라운드 Claude low)
   const readOnlyTools = new Set<string>();
-  // 배포 과도기 자동 복구(A3a 리뷰 2라운드 Codex medium, 1라운드 이월): 호스트에 준 툴 목록에 위젯 주소(_meta.ui.resourceUri)가 한 번도 없었는데
-  // 원격 resources/list 가 ui:// 위젯을 돌려주면(위젯 이전 인스턴스가 tools/list 를, 새 인스턴스가 resources/list 를 받음) tools/list_changed 를 한 번 보낸다
+  // 배포 과도기 자동 복구(A3a 리뷰 2라운드 Codex medium, 1라운드 이월): 호스트에 준 툴 목록(마지막 페이지까지)에 위젯 주소(_meta.ui.resourceUri)가
+  // 한 번도 없었는데 원격 resources/list 가 ui:// 위젯을 돌려주면(위젯 이전 인스턴스가 tools/list 를, 새 인스턴스가 resources/list 를 받음) tools/list_changed 를 보낸다.
+  // A3a 리뷰 3라운드(Codex·Claude·Gemini low): 첫 페이지만 받은 때는 보내지 않고(toolsFullyListed), 알림을 따라 다시 읽은 목록이 또 옛 인스턴스였으면
+  // 그 뒤 resources/list 가 다시 위젯을 보일 때 또 보낸다(알림마다 새 툴 목록 + 새 위젯 목록이 있어야 해 연속 발송은 없고, 최대 WIDGET_NUDGE_MAX 번)
   let toolsWidgetSeen = false;
   let widgetResourceSeen = false;
-  let widgetNudged = false;
+  let toolsFullyListed = false;
+  let widgetNudges = 0;
   /** 지금 거절 상태(await 사이에 다른 요청이 바꿀 수 있어 처리기 맨 앞의 확인과 따로 다시 읽는다) */
   const rejectedNow = (): { problem: KeyProblem; detail: string } | undefined => rejection;
   const gettingStartedUrl = resolveGettingStartedUrl(config.endpoint);
@@ -366,7 +419,7 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     });
     ledger.attach(transport);
     try {
-      await client.connect(transport);
+      await client.connect(transport, proxyOptions.connectTimeoutMs === undefined ? undefined : { timeout: proxyOptions.connectTimeoutMs });
       return client;
     } catch (error) {
       await client.close().catch(() => undefined);
@@ -415,10 +468,11 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
    * - 그 밖의 전송 오류(네트워크 끊김·3.1MB 본문 도중 끊김 등): 은퇴(다음 요청은 새로 연결, 떠 있던 요청은 끊지 않음)
    * onSent 는 원격 연결(initialize)이 끝나 이 요청을 실제로 보낼 때 부른다(그 전에 실패하면 서버에서 실행되지 않았다).
    *
-   * 요청마다 신호(signal)를 따로 만들어 run 에 넘기고, 요청이 끝나면(성공·실패 모두) 끊는다(A3a 리뷰 2라운드 세 채널 공통 medium).
+   * 요청마다 신호(signal)를 따로 만들어 run 에 넘기고, 요청이 실패하면 끊는다(A3a 리뷰 2라운드 세 채널 공통 medium).
    * SDK(1.32.2 Protocol.request)는 전송이 실패하면(HTTP 오류) 시간 타이머만 지우고 응답·진행 처리기를 남겨, 연결을 닫지 않게 된 뒤로
    * HTTP 오류마다 처리기가 쌓였다(429 50번 → 50개). 신호를 끊으면 SDK 가 그 요청의 두 처리기를 지운다(이미 끝난 요청이라 아무것도 끊기지 않고,
-   * SDK 가 보내는 취소 알림은 remoteRequests.ts 가 원격에 보내지 않는다). 같은 신호로 시간 초과·호스트 취소 때 원래 HTTP 요청도 끊는다.
+   * SDK 가 보내는 취소 알림은 remoteRequests.ts 가 원격에 보내지 않는다). 같은 신호로 호스트 취소 때 원래 HTTP 요청도 끊는다.
+   * 성공한 요청은 SDK 가 응답을 받을 때 처리기를 이미 지웠으므로 끊지 않는다(A3a 리뷰 3라운드 Gemini low: 성공마다 로컬 취소 알림을 만들던 것)
    */
   const withRemote = async <T>(
     run: (client: Client, signal: AbortSignal) => Promise<T>,
@@ -445,11 +499,11 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
         error instanceof McpError ||
         (error instanceof StreamableHTTPError && error.code !== 401 && !RECONNECT_STATUSES.has(error.code ?? 0));
       if (!keep) retire(connection);
+      // 실패한 요청의 SDK 처리기 정리(위 주석)
+      request.abort();
       throw error;
     } finally {
       outerSignal.removeEventListener('abort', onOuterAbort);
-      // 끝난 요청의 SDK 처리기 정리(위 주석). 성공한 요청은 아무 일도 없다
-      request.abort();
       connection.active -= 1;
       if (connection.retired && connection.active === 0) void closeConnection(connection);
     }
@@ -484,10 +538,15 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     return rejection;
   };
 
-  /** 위젯이 보이기 시작했는데 호스트가 가진 툴 목록에는 위젯 주소가 없으면 목록을 다시 읽게 한 번 알린다(응답을 보낸 뒤에) */
+  /**
+   * 위젯이 보이는데 호스트가 마지막 페이지까지 받은 툴 목록에는 위젯 주소가 없으면 목록을 다시 읽게 알린다(응답을 보낸 뒤에).
+   * 보낸 뒤에는 새 툴 목록(마지막 페이지까지)과 새 위젯 목록을 다시 봐야 또 보낸다(최대 WIDGET_NUDGE_MAX 번, 반복 폭주 없음)
+   */
   const nudgeWidgetTools = (): void => {
-    if (config.widgetOff || rejection || widgetNudged || !toolsListed || toolsWidgetSeen || !widgetResourceSeen) return;
-    widgetNudged = true;
+    if (config.widgetOff || rejection || widgetNudges >= WIDGET_NUDGE_MAX || !toolsFullyListed || toolsWidgetSeen || !widgetResourceSeen) return;
+    widgetNudges += 1;
+    toolsFullyListed = false;
+    widgetResourceSeen = false;
     setImmediate(() => {
       if (!rejection) void server.sendToolListChanged().catch(() => undefined);
     });
@@ -501,7 +560,10 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       const ui = tool._meta && isRecord(tool._meta.ui) ? tool._meta.ui : undefined;
       if (ui && typeof ui.resourceUri === 'string' && ui.resourceUri) toolsWidgetSeen = true;
     }
-    if (lastPage) nudgeWidgetTools();
+    if (lastPage) {
+      toolsFullyListed = true;
+      nudgeWidgetTools();
+    }
   };
 
   const noteListedResources = (result: unknown): void => {
@@ -592,7 +654,18 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     });
   });
 
+  // 호스트가 원격에 보낸 뒤 취소한 부작용 툴 이름(다음 tools/call 결과 앞에 한 번 알린다, describeCancelledAfterSend)
+  const cancelledAfterSend: string[] = [];
+
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const result = await callTool(request, extra);
+    // 이 호출도 취소됐으면 응답이 호스트에 가지 않으므로 안내를 남겨 둔다
+    if (extra.signal.aborted || cancelledAfterSend.length === 0) return result;
+    const notice = describeCancelledAfterSend(cancelledAfterSend.splice(0));
+    return { ...result, content: [{ type: 'text', text: notice }, ...(result.content ?? [])] };
+  });
+
+  async function callTool(request: CallToolRequest, extra: ToolCallExtra): Promise<CallToolResult> {
     if (rejection) {
       return request.params.name === GUIDE_TOOL_NAME
         ? getStartedResult(gettingStartedUrl, rejection.problem, proxyOptions.guide, rejection.detail, mcpb)
@@ -607,19 +680,33 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       };
     }
     let sent = false;
+    const readOnly = readOnlyTools.has(request.params.name);
     try {
       // CallToolResultSchema 는 느슨한(loose) 결과 스키마라 structuredContent·_meta(예: agent_chat 의 'jober/turn')·image 를 그대로 둔다(test/proxy.test.ts)
-      return await withRemote(
+      const result = await withRemote(
         (client, signal) => client.request({ method: 'tools/call', params: request.params }, CallToolResultSchema, { ...options, signal }),
         extra.signal,
         () => {
           sent = true;
         },
       );
+      // 결과가 온 순간 호스트가 취소했으면 이 결과도 호스트에 가지 않는다(서버에서는 실행됨): 다음 결과 앞에 확인 안내
+      if (extra.signal.aborted && !readOnly && !cancelledAfterSend.includes(request.params.name)) cancelledAfterSend.push(request.params.name);
+      return result;
     } catch (error) {
-      // 시간 초과는 연결 문제가 아니므로 연결은 그대로 두고, 중복 실행이 없게 재시도 대신 상태 확인을 안내한다
+      // 호스트가 취소했다: 이 응답은 호스트에 가지 않는다(MCP 규칙). 원격에 이미 보낸 부작용 툴이면 다음 tools/call 결과 앞에 확인 안내를 붙인다
+      if (extra.signal.aborted) {
+        if (sent && !readOnly && !cancelledAfterSend.includes(request.params.name)) cancelledAfterSend.push(request.params.name);
+        return { content: [{ type: 'text', text: `${request.params.name} 요청이 취소됐어요. / The ${request.params.name} request was cancelled.` }], isError: true };
+      }
+      // 시간 초과는 연결 문제가 아니므로 연결은 그대로 두고, 중복 실행이 없게 재시도 대신 상태 확인을 안내한다.
+      // 원격 연결(initialize)에서 시간이 지났으면 툴 호출은 보내지 않았고, 조회 툴은 다시 조회하면 된다(A3a 리뷰 3라운드 low)
       if (error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
-        return { content: [{ type: 'text', text: describeToolCallTimeout(request.params.name, toolCallTimeoutMs) }], isError: true };
+        let text: string;
+        if (!sent) text = describeConnectTimeout(request.params.name);
+        else if (readOnly) text = describeReadOnlyTimeout(request.params.name, toolCallTimeoutMs);
+        else text = describeToolCallTimeout(request.params.name, toolCallTimeoutMs);
+        return { content: [{ type: 'text', text }], isError: true };
       }
       if (isRemoteRpcError(error)) throw error;
       if (isUnauthorized(error)) {
@@ -640,13 +727,13 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
         };
       }
       // 조회 툴은 다시 불러도 안전하다(확인 안내 대신 다시 시도, A3a 리뷰 2라운드 Claude low)
-      const advice = readOnlyTools.has(request.params.name) ? describeReadOnlyRetry(request.params.name) : describeUnknownOutcome(request.params.name);
+      const advice = readOnly ? describeReadOnlyRetry(request.params.name) : describeUnknownOutcome(request.params.name);
       const text = unknownOutcome
         ? `${describeLostResponse(error, request.params.name)} ${advice}`
         : describeRemoteError(error, config.endpoint, config.apiKey, mcpb);
       return { content: [{ type: 'text', text }], isError: true };
     }
-  });
+  }
 
   return { server, closeRemote };
 }

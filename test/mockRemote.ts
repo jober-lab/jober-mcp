@@ -246,6 +246,12 @@ export interface MethodFailure {
   cut?: boolean;
   /** status 응답을 이만큼 늦게 보낸다(늦게 온 401 재현, A3a 리뷰 2라운드) */
   delayMs?: number;
+  /** true 면 status 헤더와 본문 일부만 보내고 본문을 끝내지 않는다(오류 본문 멈춤 재현, A3a 리뷰 3라운드 Codex medium) */
+  stallBody?: boolean;
+  /** 지정하면 HTTP 200 JSON-RPC 응답의 result 로 이 값을 그대로 보낸다(형식이 틀린 결과 재현, A3a 리뷰 3라운드 Claude medium) */
+  result?: unknown;
+  /** true 면 HTTP 200 text/html 본문으로 답한다(예상 밖 형식, A3a 리뷰 3라운드 Gemini low) */
+  html?: boolean;
 }
 
 export interface GuideResponse {
@@ -284,6 +290,8 @@ export interface MockRemote {
   resourcesDelayMs: number;
   /** tools/list 응답 지연(ms). tools/list 가 떠 있는 사이 다른 요청이 키 거절을 받는 경합 재현(A3a) */
   toolsListDelayMs: number;
+  /** true 면 tools/list 에만 위젯 주소(resourceUri)가 없다(리소스는 정상. 배포 과도기 옛 인스턴스가 툴 목록을 받는 경우, A3a 리뷰 3라운드) */
+  toolsWithoutWidget: boolean;
   /** 메서드별 실패(키 = JSON-RPC method). forceStatus 보다 뒤에 본다 */
   methodFailures: Record<string, MethodFailure>;
   /** initialize 응답 지연(ms). 새 연결을 맺는 사이 옛 연결에 늦은 401 이 오는 경합 재현(A3a 리뷰 2라운드) */
@@ -300,6 +308,7 @@ function buildServer(mock: {
   widgetUnavailable: boolean;
   resourcesDelayMs: number;
   toolsListDelayMs: number;
+  toolsWithoutWidget: boolean;
 }): Server {
   const server = new Server(
     { name: 'mock-jober-remote', version: '0.0.0' },
@@ -317,7 +326,7 @@ function buildServer(mock: {
         ...(READ_ONLY_TOOLS.includes(name) ? { annotations: { readOnlyHint: true } } : {}),
         ...extras,
         // 위젯 검사 실패 인스턴스·위젯 이전 서버: 가시성만(resourceUri 없음, A3a 리뷰 1라운드 Codex medium: 위젯 이전 서버 툴 목록에도 주소가 없다)
-        ...((mock.widgetUnavailable || mock.withoutResources) && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
+        ...((mock.widgetUnavailable || mock.withoutResources || mock.toolsWithoutWidget) && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
       };
     });
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
@@ -396,6 +405,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     widgetUnavailable: false,
     resourcesDelayMs: 0,
     toolsListDelayMs: 0,
+    toolsWithoutWidget: false,
     methodFailures: {} as Record<string, MethodFailure>,
     initializeDelayMs: 0,
   };
@@ -447,6 +457,22 @@ export async function startMockRemote(): Promise<MockRemote> {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(3_200_000) });
         res.write(`{"jsonrpc":"2.0","id":${JSON.stringify((body as { id?: unknown }).id ?? null)},"result":{"contents":[{"text":"`);
         setTimeout(() => res.destroy(), 20);
+        return;
+      }
+      if (failure?.html) {
+        res.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>proxy error page</title>');
+        return;
+      }
+      if (failure?.result !== undefined) {
+        res
+          .writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ jsonrpc: '2.0', id: (body as { id?: unknown }).id ?? null, result: failure.result }));
+        return;
+      }
+      if (failure?.status && failure.stallBody) {
+        // 오류 헤더와 본문 일부만 보내고 끝내지 않는다(클라이언트가 끊을 때까지)
+        res.writeHead(failure.status, { 'Content-Type': 'application/json' });
+        res.write('{"message":"');
         return;
       }
       if (failure?.status) {

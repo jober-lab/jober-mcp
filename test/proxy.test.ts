@@ -1035,6 +1035,9 @@ describe('원격 jober MCP 프록시', () => {
       expect(firstText(read)).toContain('HTTP 503');
       expect(firstText(read)).toContain('조회 툴이라 다시 불러도');
       expect(firstText(read)).not.toContain('바로 다시 보내지 말고');
+      // get_job 은 기한이 지난 진행 중 작업을 조회 때 정리하므로 '서버 상태가 바뀌지 않는다'고 단정하지 않는다(A3a 리뷰 3라운드 Codex low)
+      expect(firstText(read)).not.toContain('서버 상태가 바뀌지 않아요');
+      expect(firstText(read)).toContain('다시 조회해 주세요');
       const send = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
       expect(firstText(send)).toContain('바로 다시 보내지 말고');
       expect(firstText(send)).not.toContain('조회 툴이라');
@@ -1048,7 +1051,10 @@ describe('원격 jober MCP 프록시', () => {
       client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
         changed += 1;
       });
-      expect((await client.listTools()).tools.some((tool) => (tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri)).toBe(false);
+      // 마지막 페이지까지 받은 목록 기준(A3a 리뷰 3라운드: 첫 페이지만 받은 때는 알리지 않는다)
+      const page1 = await client.listTools();
+      expect(page1.tools.some((tool) => (tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri)).toBe(false);
+      await client.listTools({ cursor: page1.nextCursor });
       expect((await client.listResources()).resources).toEqual([]);
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(changed).toBe(0);
@@ -1087,12 +1093,195 @@ describe('원격 jober MCP 프록시', () => {
       expect(changed).toBe(0);
     });
 
-    it('연결 시간 초과(UND_ERR_CONNECT_TIMEOUT)는 서버에 닿지 않은 실패, 응답 형식 오류(ZodError)는 연결 끊김이 아니다', () => {
+    it('연결 시간 초과(UND_ERR_CONNECT_TIMEOUT)는 서버에 닿지 않은 실패다', () => {
       const connectTimeout = new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
       expect(mayHaveRun(connectTimeout)).toBe(false);
-      const shape = Object.assign(new Error('invalid result'), { name: 'ZodError' });
-      expect(describeRemoteError(shape, new URL('https://api.jober.io/mcp'))).toContain('응답 형식');
-      expect(describeRemoteError(shape, new URL('https://api.jober.io/mcp'))).not.toContain('연결할 수 없습니다');
+    });
+  });
+
+  describe('[A3a-r3] 형식 오류 판별·오류 본문 멈춤·취소 뒤 안내·목록 알림·시간 초과 안내(2026-12-10 A3a 리뷰 3라운드)', () => {
+    const methodsOf = () => remote.requests.map((request) => (request.body as { method?: string }).method);
+    const countOf = (method: string) => methodsOf().filter((name) => name === method).length;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const waitFor = async (condition: () => boolean, timeoutMs = 2_000) => {
+      const until = Date.now() + timeoutMs;
+      while (!condition() && Date.now() < until) await sleep(10);
+      return condition();
+    };
+
+    // Claude medium: SDK 1.32.2 가 실제로 던지는 형식 오류는 이름이 '$ZodError' 라 이름 비교('ZodError')로는 못 잡아 연결 끊김·연결 불가로 안내하고 매번 다시 연결했다
+    it('원격이 형식이 틀린 결과를 주면(SDK 가 실제로 던지는 오류) 연결 끊김·연결 불가가 아니라 응답 형식 안내이고, 연결을 다시 맺지 않는다', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.methodFailures['tools/call'] = { result: { content: 5 } };
+      remote.methodFailures['resources/list'] = { result: { resources: 'bad' } };
+      const call = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(call.isError).toBe(true);
+      expect(firstText(call)).toContain('submit_send 응답 형식이 예상과 달라');
+      // 응답은 받았다(서버에서 실행됨): 발송 툴은 다시 보내기 전에 확인
+      expect(firstText(call)).toContain('바로 다시 보내지 말고');
+      expect(firstText(call)).not.toContain('연결이 도중에 끊겨');
+      const listError = await client.listResources().catch((error: unknown) => error);
+      expect((listError as McpError).message).toContain('응답 형식이 예상과 달라');
+      expect((listError as McpError).message).not.toContain('연결할 수 없습니다');
+      remote.methodFailures = {};
+      expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBeFalsy();
+      expect(countOf('initialize')).toBe(1);
+    });
+
+    // Codex medium: 503 헤더는 왔는데 본문이 끝나지 않으면, 헤더만 보고 추적을 풀어 시간 초과 뒤에도 HTTP 요청이 살아 있었다
+    it('오류 응답(503) 헤더 뒤 본문이 멈추면 시간 초과 때 그 HTTP 요청(본문)까지 끊고, 이미 답한 요청이라 취소 알림은 보내지 않으며 같은 연결의 다른 호출은 정상', async () => {
+      const client = await open(remote.url, undefined, { toolCallTimeoutMs: 300 });
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.methodFailures['tools/call'] = { status: 503, stallBody: true };
+      const result = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('시간 초과');
+      expect(await waitFor(() => remote.abortedMethods.includes('tools/call'))).toBe(true);
+      remote.methodFailures = {};
+      expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBeFalsy();
+      expect(countOf('notifications/cancelled')).toBe(0);
+      expect(countOf('initialize')).toBe(1);
+    });
+
+    it('오류 응답 본문이 멈춘 사이 호스트가 취소해도 그 HTTP 요청(본문)을 끊는다', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.methodFailures['tools/call'] = { status: 503, stallBody: true };
+      const controller = new AbortController();
+      const cancelled = client.callTool({ name: 'agent_chat', arguments: { message: '취소' } }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
+      expect(await waitFor(() => countOf('tools/call') === 1)).toBe(true);
+      await sleep(50);
+      controller.abort('user cancelled');
+      expect(await cancelled).toBeDefined();
+      expect(await waitFor(() => remote.abortedMethods.includes('tools/call'))).toBe(true);
+    });
+
+    // Codex medium·Claude low: 호스트가 취소한 요청에는 응답을 보내지 않으므로(MCP 규칙) 그 호출로는 '실행됐을 수 있다'를 알릴 수 없다 → 다음 tools/call 결과 앞에
+    it('호스트가 원격에 보낸 발송 tools/call 을 취소하면 다음 tools/call 결과 앞에 실행됐을 수 있다는 확인 안내를 한 번 붙인다(조회 툴 취소는 붙이지 않음)', async () => {
+      remote.toolDelayMs = 400;
+      const client = await open(remote.url);
+      const page1 = await client.listTools();
+      await client.listTools({ cursor: page1.nextCursor });
+      const cancel = async (name: string, args: Record<string, unknown>, nth: number) => {
+        const controller = new AbortController();
+        const pending = client.callTool({ name, arguments: args }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
+        expect(await waitFor(() => countOf('tools/call') === nth)).toBe(true);
+        controller.abort('user cancelled');
+        await pending;
+        expect(await waitFor(() => remote.abortedMethods.filter((method) => method === 'tools/call').length === nth)).toBe(true);
+      };
+      // 조회 툴(get_job, readOnlyHint) 취소: 안내 없음
+      await cancel('get_job', {}, 1);
+      // 발송 툴 취소: 다음 결과 앞에 안내
+      await cancel('submit_send', { idempotencyKey: 'k-cancel' }, 2);
+      remote.toolDelayMs = 0;
+      const next = await client.callTool({ name: 'get_job', arguments: { jobUuid: 'j-1' } });
+      expect(next.isError).toBeFalsy();
+      expect(firstText(next)).toContain('[확인 필요]');
+      expect(firstText(next)).toContain('직전에 취소한 submit_send 요청');
+      expect(firstText(next)).toContain('같은 idempotencyKey');
+      expect(firstText(next)).not.toContain('get_job');
+      // 원래 결과는 그대로(안내 글 하나만 앞에)
+      expect(next.content).toHaveLength(2);
+      expect((next.content as Array<{ text?: string }>)[1]?.text).toBe('get_job ok');
+      expect(next.structuredContent).toEqual({ tool: 'get_job', echo: { jobUuid: 'j-1' } });
+      // 한 번만
+      expect(firstText(await client.callTool({ name: 'get_job', arguments: {} }))).not.toContain('[확인 필요]');
+    });
+
+    // Codex·Claude·Gemini low: 첫 페이지만 받은 때(toolsListed 는 첫 페이지부터 참) resources/list 가 오면 알림을 미리 소진했다
+    it('툴 목록 첫 페이지만 받은 때는 위젯 알림을 보내지 않고, 마지막 페이지를 받은 뒤 보낸다', async () => {
+      remote.toolsWithoutWidget = true;
+      const client = await open(remote.url);
+      let changed = 0;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      const page1 = await client.listTools();
+      expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
+      await sleep(30);
+      expect(changed).toBe(0);
+      await client.listTools({ cursor: page1.nextCursor });
+      expect(await waitFor(() => changed === 1)).toBe(true);
+    });
+
+    // Codex·Claude low: 알림을 따라 다시 읽은 툴 목록이 또 옛 인스턴스에 닿으면 한 번짜리 기회가 소진됐다
+    it('알림을 따라 다시 읽은 툴 목록이 또 옛 인스턴스였으면, 그 뒤 위젯 목록이 다시 보일 때 한 번 더 알린다(새 목록과 새 위젯 목록이 있어야, 최대 3번)', async () => {
+      remote.toolsWithoutWidget = true;
+      const client = await open(remote.url);
+      let changed = 0;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      const listAll = async () => {
+        const page1 = await client.listTools();
+        return [...page1.tools, ...(await client.listTools({ cursor: page1.nextCursor })).tools];
+      };
+      await listAll();
+      await client.listResources();
+      expect(await waitFor(() => changed === 1)).toBe(true);
+      // 다시 읽은 목록도 옛 인스턴스: 새 위젯 목록을 보기 전에는 또 알리지 않는다(연속 발송 없음)
+      await listAll();
+      await sleep(30);
+      expect(changed).toBe(1);
+      await client.listResources();
+      expect(await waitFor(() => changed === 2)).toBe(true);
+      for (let i = 0; i < 3; i += 1) {
+        await listAll();
+        await client.listResources();
+      }
+      await sleep(30);
+      expect(changed).toBe(3);
+      // 새 인스턴스 목록(주소 있음)을 받은 뒤로는 알리지 않는다
+      remote.toolsWithoutWidget = false;
+      expect((await listAll()).find((tool) => tool.name === 'agent_chat')?._meta).toEqual({ ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } });
+    });
+
+    // Codex·Claude·Gemini low: 조회 툴이 시간 초과면 발송 툴의 '바로 다시 보내지 말고 확인' 대신 다시 조회
+    it('조회 툴이 시간 안에 답하지 않으면 다시 조회 안내(발송 툴은 확인 안내 그대로)', async () => {
+      remote.toolDelayMs = 700;
+      const client = await open(remote.url, undefined, { toolCallTimeoutMs: 300 });
+      const page1 = await client.listTools();
+      await client.listTools({ cursor: page1.nextCursor });
+      const read = await client.callTool({ name: 'get_job', arguments: {} });
+      expect(read.isError).toBe(true);
+      expect(firstText(read)).toContain('시간 초과');
+      expect(firstText(read)).toContain('조회 툴이라 다시 불러도');
+      expect(firstText(read)).not.toContain('바로 다시 보내지 말고');
+      const send = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(firstText(send)).toContain('같은 요청을 바로 다시 보내지 말고');
+    });
+
+    // Codex low: 첫 initialize 가 시간 초과면 툴 POST 는 0건인데 '실행됐을 수 있다'고 답했다
+    it('원격 연결(initialize)이 시간 안에 끝나지 않으면 툴 호출을 보내지 않았다고 안내한다(실행됐을 수 있다고 하지 않음)', async () => {
+      remote.initializeDelayMs = 600;
+      const client = await open(remote.url, undefined, { connectTimeoutMs: 200 });
+      const result = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('submit_send 을(를) 보내지 않았어요');
+      expect(firstText(result)).not.toContain('끝났을 수 있으니');
+      expect(firstText(result)).not.toContain('실행됐을 수 있으니');
+      expect(countOf('tools/call')).toBe(0);
+      remote.initializeDelayMs = 0;
+      expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBeFalsy();
+    });
+
+    // Gemini low: 200 본문이 도중에 끊기거나 예상 밖 형식이면 끝난 요청인데도 추적이 남아, 처리기 정리 때 원격에 취소 알림이 한 번 더 나갔다
+    it.each([
+      ['도중에 끊긴 200 본문', { cut: true }],
+      ['예상 밖 형식(200 text/html)', { html: true }],
+    ])('%s 은 끝난 요청이라 같이 떠 있는 호출이 있어도 원격에 취소 알림을 보내지 않는다', async (_label, failure) => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.toolDelayMs = 400;
+      const pendingAction = client.callTool({ name: 'agent_action', arguments: { op: 'confirm' } });
+      expect(await waitFor(() => countOf('tools/call') === 1)).toBe(true);
+      remote.methodFailures['resources/read'] = failure;
+      await expect(client.readResource({ uri: WIDGET_URI })).rejects.toMatchObject({ code: ErrorCode.InternalError });
+      expect((await pendingAction).isError).toBeFalsy();
+      await sleep(50);
+      expect(countOf('notifications/cancelled')).toBe(0);
     });
   });
 });
