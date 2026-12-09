@@ -998,7 +998,8 @@ describe('원격 jober MCP 프록시', () => {
       // 옛 연결(C1): resources/list 가 300ms 뒤 401
       remote.methodFailures['resources/list'] = { status: 401, delayMs: 300, body: { error: 'invalid_token', jober: { reason: 'API_KEY_INVALID' } } };
       const lateRejected = client.listResources();
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      // 옛 연결의 resources/list 가 원격에 닿은 뒤(고정 대기 대신 신호, A3a 리뷰 4라운드 Codex low)
+      expect(await waitFor(() => countOf('resources/list') === 1)).toBe(true);
       // C1 을 은퇴시키는 도중 끊김 → 다음 요청은 새 연결(C2), initialize 500ms
       remote.methodFailures['resources/read'] = { cut: true };
       await expect(client.readResource({ uri: WIDGET_URI })).rejects.toMatchObject({ code: ErrorCode.InternalError });
@@ -1150,8 +1151,8 @@ describe('원격 jober MCP 프록시', () => {
       remote.methodFailures['tools/call'] = { status: 503, stallBody: true };
       const controller = new AbortController();
       const cancelled = client.callTool({ name: 'agent_chat', arguments: { message: '취소' } }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
-      expect(await waitFor(() => countOf('tools/call') === 1)).toBe(true);
-      await sleep(50);
+      // 원격이 오류 헤더를 보내고 본문에서 멈춘 뒤에 취소한다(고정 대기 대신 신호, A3a 리뷰 4라운드 Codex low)
+      expect(await waitFor(() => remote.stalledMethods.includes('tools/call'))).toBe(true);
       controller.abort('user cancelled');
       expect(await cancelled).toBeDefined();
       expect(await waitFor(() => remote.abortedMethods.includes('tools/call'))).toBe(true);
@@ -1176,7 +1177,9 @@ describe('원격 jober MCP 프록시', () => {
       // 발송 툴 취소: 다음 결과 앞에 안내
       await cancel('submit_send', { idempotencyKey: 'k-cancel' }, 2);
       remote.toolDelayMs = 0;
-      const next = await client.callTool({ name: 'get_job', arguments: { jobUuid: 'j-1' } });
+      // 조회 호출(모델의 get_job)에는 붙이지 않고 남겨 둔다(A3a 리뷰 4라운드: 조회 결과가 안내를 소진하지 않게)
+      expect(firstText(await client.callTool({ name: 'get_job', arguments: { jobUuid: 'j-1' } }))).not.toContain('[확인 필요]');
+      const next = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-next' } });
       expect(next.isError).toBeFalsy();
       expect(firstText(next)).toContain('[확인 필요]');
       expect(firstText(next)).toContain('직전에 취소한 submit_send 요청');
@@ -1184,10 +1187,81 @@ describe('원격 jober MCP 프록시', () => {
       expect(firstText(next)).not.toContain('get_job');
       // 원래 결과는 그대로(안내 글 하나만 앞에)
       expect(next.content).toHaveLength(2);
-      expect((next.content as Array<{ text?: string }>)[1]?.text).toBe('get_job ok');
-      expect(next.structuredContent).toEqual({ tool: 'get_job', echo: { jobUuid: 'j-1' } });
+      expect((next.content as Array<{ text?: string }>)[1]?.text).toBe('submit_send ok');
+      expect(next.structuredContent).toEqual({ tool: 'submit_send', echo: { idempotencyKey: 'k-next' } });
       // 한 번만
-      expect(firstText(await client.callTool({ name: 'get_job', arguments: {} }))).not.toContain('[확인 필요]');
+      expect(firstText(await client.callTool({ name: 'agent_chat', arguments: { message: '다음' } }))).not.toContain('[확인 필요]');
+    });
+
+    // A3a 리뷰 4라운드(Codex medium·Claude low 1·Gemini low): 위젯이 2초마다 부르는 GET_JOB 폴링(agent_action, surface 'app')이 먼저 끝나면
+    // 그 결과(위젯만 받음) 앞에 안내가 붙어 소진돼 모델은 끝내 몰랐다 → 조회성·위젯 호출에는 붙이지 않고 다음 대화용 호출에 붙인다
+    it('발송 취소 → 위젯 GET_JOB 폴링·위젯 버튼·모델의 조회 → 모델의 대화 호출 순서면 안내는 대화 호출 결과에만 한 번 붙는다', async () => {
+      remote.toolDelayMs = 400;
+      const client = await open(remote.url);
+      const page1 = await client.listTools();
+      await client.listTools({ cursor: page1.nextCursor });
+      const controller = new AbortController();
+      const pending = client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-cancel' } }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
+      expect(await waitFor(() => countOf('tools/call') === 1)).toBe(true);
+      controller.abort('user cancelled');
+      await pending;
+      remote.toolDelayMs = 0;
+      const widgetPoll = await client.callTool({ name: 'agent_action', arguments: { op: 'GET_JOB', args: { jobUuid: 'j-1' }, surface: 'app' } });
+      expect(widgetPoll.isError).toBeFalsy();
+      expect(firstText(widgetPoll)).not.toContain('[확인 필요]');
+      // 위젯 버튼(쓰기 op 라도 surface 'app' 결과는 위젯만 받는다)
+      expect(firstText(await client.callTool({ name: 'agent_action', arguments: { op: 'SET_LANDING', args: { mode: 'NONE' }, surface: 'app' } }))).not.toContain('[확인 필요]');
+      // 모델이 부른 조회 op(surface 없음)·조회 툴
+      expect(firstText(await client.callTool({ name: 'agent_action', arguments: { op: 'GET_JOB', args: { jobUuid: 'j-1' } } }))).not.toContain('[확인 필요]');
+      expect(firstText(await client.callTool({ name: 'list_campaigns', arguments: {} }))).not.toContain('[확인 필요]');
+      const chat = await client.callTool({ name: 'agent_chat', arguments: { message: '어떻게 됐어?' } });
+      expect(firstText(chat)).toContain('직전에 취소한 submit_send 요청');
+      expect(chat.content).toHaveLength(4);
+      expect(firstText(await client.callTool({ name: 'agent_chat', arguments: { message: '다음' } }))).not.toContain('[확인 필요]');
+    });
+
+    // A3a 리뷰 4라운드(Claude low 2·Gemini low): agent_action 은 툴 단위 readOnly 가 아니라, 위젯 GET_JOB 폴링이 취소돼도(iframe 해제 등)
+    // '발송·대화가 실행됐을 수 있어요'가 붙었다 → agent_action 조회 op 취소는 기록하지 않고, 쓰기 op 취소는 op 까지 적어 알린다
+    it('agent_action 조회 op(GET_JOB) 취소는 안내를 만들지 않고, 쓰기 op 취소는 op 이름까지 알린다', async () => {
+      remote.toolDelayMs = 400;
+      const client = await open(remote.url);
+      const page1 = await client.listTools();
+      await client.listTools({ cursor: page1.nextCursor });
+      const cancel = async (args: Record<string, unknown>, nth: number, aborted: number) => {
+        const controller = new AbortController();
+        const pending = client.callTool({ name: 'agent_action', arguments: args }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
+        expect(await waitFor(() => countOf('tools/call') === nth)).toBe(true);
+        controller.abort('host cancelled');
+        await pending;
+        expect(await waitFor(() => remote.abortedMethods.filter((method) => method === 'tools/call').length === aborted)).toBe(true);
+      };
+      await cancel({ op: 'GET_JOB', args: { jobUuid: 'j-1' }, surface: 'app' }, 1, 1);
+      remote.toolDelayMs = 0;
+      expect(firstText(await client.callTool({ name: 'agent_chat', arguments: { message: '계속' } }))).not.toContain('[확인 필요]');
+      remote.toolDelayMs = 400;
+      await cancel({ op: 'SET_LANDING', args: { mode: 'GENERATE' }, surface: 'app' }, 3, 2);
+      remote.toolDelayMs = 0;
+      const chat = await client.callTool({ name: 'agent_chat', arguments: { message: '계속' } });
+      expect(firstText(chat)).toContain('직전에 취소한 agent_action(SET_LANDING) 요청');
+    });
+
+    // A3a 리뷰 4라운드(Codex·Gemini·Claude low 3): 첫 원격 연결(initialize)을 기다리는 사이 취소하면 툴 POST 는 0건인데
+    // 다음 답에 '원격에 이미 보낸 뒤라 실행됐을 수 있어요'가 붙었다
+    it('원격 연결(initialize)을 기다리는 사이 취소한 발송은 원격에 보내지 않고, 다음 답에 확인 안내도 붙이지 않는다', async () => {
+      remote.initializeDelayMs = 400;
+      const client = await open(remote.url);
+      const controller = new AbortController();
+      const pending = client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-early' } }, undefined, { signal: controller.signal }).catch((error: unknown) => error);
+      expect(await waitFor(() => countOf('initialize') === 1)).toBe(true);
+      controller.abort('user cancelled');
+      await pending;
+      remote.initializeDelayMs = 0;
+      const chat = await client.callTool({ name: 'agent_chat', arguments: { message: '안녕' } });
+      expect(chat.isError).toBeFalsy();
+      expect(firstText(chat)).not.toContain('[확인 필요]');
+      const calls = remote.requests.map((request) => request.body as { method?: string; params?: { name?: string } }).filter((body) => body.method === 'tools/call');
+      expect(calls.map((body) => body.params?.name)).toEqual(['agent_chat']);
+      expect(countOf('initialize')).toBe(1);
     });
 
     // Codex·Claude·Gemini low: 첫 페이지만 받은 때(toolsListed 는 첫 페이지부터 참) resources/list 가 오면 알림을 미리 소진했다

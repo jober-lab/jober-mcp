@@ -298,6 +298,8 @@ export interface MockRemote {
   initializeDelayMs: number;
   /** 응답을 다 보내기 전에 클라이언트가 끊은 요청의 JSON-RPC method(중계기가 실제 HTTP 요청을 취소했는지, A3a 리뷰 2라운드) */
   abortedMethods: string[];
+  /** stallBody 실패로 오류 헤더·본문 일부를 보내고 멈춘 요청의 JSON-RPC method(테스트가 고정 대기 대신 이 신호 뒤에 취소한다, A3a 리뷰 4라운드 Codex low) */
+  stalledMethods: string[];
   close(): Promise<void>;
 }
 
@@ -410,6 +412,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     initializeDelayMs: 0,
   };
   const abortedMethods: string[] = [];
+  const stalledMethods: string[] = [];
 
   const httpServer = http.createServer((req, res) => {
     void (async () => {
@@ -472,7 +475,9 @@ export async function startMockRemote(): Promise<MockRemote> {
       if (failure?.status && failure.stallBody) {
         // 오류 헤더와 본문 일부만 보내고 끝내지 않는다(클라이언트가 끊을 때까지)
         res.writeHead(failure.status, { 'Content-Type': 'application/json' });
-        res.write('{"message":"');
+        res.write('{"message":"', () => {
+          if (typeof method === 'string') stalledMethods.push(method);
+        });
         return;
       }
       if (failure?.status) {
@@ -511,6 +516,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     requests,
     guideRequests,
     abortedMethods,
+    stalledMethods,
     close: () =>
       new Promise<void>((resolve) => {
         httpServer.closeAllConnections();

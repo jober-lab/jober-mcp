@@ -112,6 +112,14 @@ export function isResponseShapeError(error: unknown): boolean {
 const RECONNECT_STATUSES = new Set([400, 404]);
 
 /** 원격 연결(initialize)은 끝났지만 그사이 키가 거절돼 이 요청을 보내지 않았다(A3a 리뷰 2라운드 Codex·Gemini low: 늦은 401 과 새 연결 경합) */
+/** 원격 연결을 기다리는 사이 호스트가 취소해 원격에 보내지 않은 요청 */
+class CancelledBeforeSend extends Error {
+  constructor() {
+    super('The request was cancelled before it was sent to the remote');
+    this.name = 'CancelledBeforeSend';
+  }
+}
+
 class RejectedBeforeSend extends Error {
   constructor() {
     super('remote key was rejected before this request was sent');
@@ -180,7 +188,8 @@ export function describeConnectTimeout(toolName: string): string {
 }
 
 /**
- * 호스트(AI 도구)가 원격에 이미 보낸 tools/call 을 취소했을 때, 다음 tools/call 결과 앞에 한 번 붙이는 안내(A3a 리뷰 3라운드 Codex medium·Claude low).
+ * 호스트(AI 도구)가 원격에 이미 보낸 쓰기 tools/call 을 취소했을 때, 다음 대화용 tools/call(조회성·위젯 직접 호출 제외) 결과 앞에 한 번 붙이는 안내
+ * (A3a 리뷰 3라운드 Codex medium·Claude low, 4라운드에서 붙일 곳·만들 조건을 좁힘).
  * MCP 규칙상 취소된 요청에는 응답을 보내지 않으므로(SDK 도 보내지 않음) 그 호출의 결과로는 '실행됐을 수 있다'를 알릴 수 없다.
  * 원격은 이미 시작한 발송·대화를 취소로 되돌리지 않는다(연결이 끊겨도 끝까지 실행될 수 있음).
  */
@@ -192,6 +201,13 @@ export function describeCancelledAfterSend(toolNames: string[]): string {
     `The cancelled ${names} request had already been sent and may have run on the server; check its state before retrying.`
   );
 }
+
+/**
+ * agent_action 의 조회 op(jober-api AgentActionService OP_TOOL 이 campaign:read 조회 툴로 잇는 op: 잡 조회·설문 목록·견적·결과).
+ * 취소돼도 바뀐 것이 없고(확인 안내를 만들지 않는다), 결과가 조회라 확인 안내를 붙일 자리도 아니다(A3a 리뷰 4라운드 Codex medium·Claude low 1·2·Gemini low:
+ * 위젯이 2초마다 부르는 GET_JOB 폴링이 안내를 먼저 받아 소진하거나, 폴링 자체가 취소돼 '발송·대화가 실행됐을 수 있다'가 잘못 붙던 것)
+ */
+export const READ_ONLY_ACTION_OPS: ReadonlySet<string> = new Set(['GET_JOB', 'LIST_SURVEYS', 'ESTIMATE', 'RESULTS']);
 
 /** 원격이 JSON-RPC 오류로 응답한 경우(툴 인자 오류 등). 그대로 전달한다. */
 function isRemoteRpcError(error: unknown): error is McpError {
@@ -489,11 +505,15 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       const client = await connection.client;
       // 연결을 기다리는 사이 다른 요청이 키 거절(401)을 받았으면 보내지 않는다(처리기가 안내 모드로 답한다)
       if (rejectedNow()) throw new RejectedBeforeSend();
+      // 연결을 기다리는 사이 호스트가 취소했으면 보내지 않는다(SDK 도 끊긴 신호로는 POST 하지 않는다). onSent 를 부르지 않아 '원격에 이미 보낸 뒤' 안내가 나가지 않는다
+      // (A3a 리뷰 4라운드 Codex·Gemini·Claude low 3: 첫 initialize 대기 중 취소에도 '보낸 뒤라 실행됐을 수 있어요'가 붙던 것)
+      if (request.signal.aborted) throw new CancelledBeforeSend();
       onSent?.();
       return await run(client, request.signal);
     } catch (error) {
       const keep =
         error instanceof RejectedBeforeSend ||
+        error instanceof CancelledBeforeSend ||
         outerSignal.aborted ||
         isResponseShapeError(error) ||
         error instanceof McpError ||
@@ -654,13 +674,29 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     });
   });
 
-  // 호스트가 원격에 보낸 뒤 취소한 부작용 툴 이름(다음 tools/call 결과 앞에 한 번 알린다, describeCancelledAfterSend)
+  // 호스트가 원격에 보낸 뒤 취소한 부작용 툴 이름(다음 대화용 tools/call 결과 앞에 한 번 알린다, describeCancelledAfterSend)
   const cancelledAfterSend: string[] = [];
+
+  /** 조회성 호출: 원격이 조회 툴(readOnlyHint)로 알린 툴, agent_action 의 조회 op(READ_ONLY_ACTION_OPS) */
+  const isLookupCall = (params: CallToolRequest['params']): boolean => {
+    if (readOnlyTools.has(params.name)) return true;
+    const op = params.name === 'agent_action' && isRecord(params.arguments) ? params.arguments.op : undefined;
+    return typeof op === 'string' && READ_ONLY_ACTION_OPS.has(op);
+  };
+  /** 위젯(MCP Apps)이 직접 부른 호출(surface 'app'): 결과는 위젯만 받고 모델·대화에는 보이지 않는다 */
+  const isWidgetCall = (params: CallToolRequest['params']): boolean => isRecord(params.arguments) && params.arguments.surface === 'app';
+  /** 안내에 쓰는 이름(agent_action 은 op 까지) */
+  const callLabelOf = (params: CallToolRequest['params']): string => {
+    const op = params.name === 'agent_action' && isRecord(params.arguments) ? params.arguments.op : undefined;
+    return typeof op === 'string' && op ? `${params.name}(${op})` : params.name;
+  };
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const result = await callTool(request, extra);
-    // 이 호출도 취소됐으면 응답이 호스트에 가지 않으므로 안내를 남겨 둔다
-    if (extra.signal.aborted || cancelledAfterSend.length === 0) return result;
+    // 이 호출도 취소됐으면 응답이 호스트에 가지 않으므로 안내를 남겨 둔다.
+    // 조회성 호출·위젯 직접 호출(위젯의 GET_JOB 폴링 등)의 결과에는 붙이지 않고 다음 대화용 호출(모델이 부른 쓰기·대화 툴)까지 남겨 둔다
+    // (A3a 리뷰 4라운드 Codex medium·Claude low 1·Gemini low: 위젯 폴링이 먼저 끝나 안내를 소진하면 모델은 끝내 몰랐다)
+    if (extra.signal.aborted || cancelledAfterSend.length === 0 || isLookupCall(request.params) || isWidgetCall(request.params)) return result;
     const notice = describeCancelledAfterSend(cancelledAfterSend.splice(0));
     return { ...result, content: [{ type: 'text', text: notice }, ...(result.content ?? [])] };
   });
@@ -681,6 +717,9 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     }
     let sent = false;
     const readOnly = readOnlyTools.has(request.params.name);
+    // 확인 안내는 원격에 실제로 보낸 쓰기 호출이 취소됐을 때만 만든다(조회 툴·agent_action 조회 op 는 취소돼도 바뀐 게 없다)
+    const lookup = isLookupCall(request.params);
+    const label = callLabelOf(request.params);
     try {
       // CallToolResultSchema 는 느슨한(loose) 결과 스키마라 structuredContent·_meta(예: agent_chat 의 'jober/turn')·image 를 그대로 둔다(test/proxy.test.ts)
       const result = await withRemote(
@@ -691,12 +730,12 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
         },
       );
       // 결과가 온 순간 호스트가 취소했으면 이 결과도 호스트에 가지 않는다(서버에서는 실행됨): 다음 결과 앞에 확인 안내
-      if (extra.signal.aborted && !readOnly && !cancelledAfterSend.includes(request.params.name)) cancelledAfterSend.push(request.params.name);
+      if (extra.signal.aborted && !lookup && !cancelledAfterSend.includes(label)) cancelledAfterSend.push(label);
       return result;
     } catch (error) {
       // 호스트가 취소했다: 이 응답은 호스트에 가지 않는다(MCP 규칙). 원격에 이미 보낸 부작용 툴이면 다음 tools/call 결과 앞에 확인 안내를 붙인다
       if (extra.signal.aborted) {
-        if (sent && !readOnly && !cancelledAfterSend.includes(request.params.name)) cancelledAfterSend.push(request.params.name);
+        if (sent && !lookup && !cancelledAfterSend.includes(label)) cancelledAfterSend.push(label);
         return { content: [{ type: 'text', text: `${request.params.name} 요청이 취소됐어요. / The ${request.params.name} request was cancelled.` }], isError: true };
       }
       // 시간 초과는 연결 문제가 아니므로 연결은 그대로 두고, 중복 실행이 없게 재시도 대신 상태 확인을 안내한다.
