@@ -6,9 +6,15 @@ import {
   CallToolRequestSchema,
   CallToolResultSchema,
   ErrorCode,
+  ListResourcesRequestSchema,
+  ListResourcesResultSchema,
+  ListResourceTemplatesRequestSchema,
+  ListResourceTemplatesResultSchema,
   ListToolsRequestSchema,
   ListToolsResultSchema,
   McpError,
+  ReadResourceRequestSchema,
+  ReadResourceResultSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   describeKeyProblem,
@@ -233,7 +239,9 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
   const toolCallTimeoutMs = proxyOptions.toolCallTimeoutMs ?? REMOTE_TOOL_CALL_TIMEOUT_MS;
 
   const connectRemote = async (): Promise<Client> => {
-    const client = new Client({ name: SERVER_NAME, version });
+    // 2026-12-08 MCP 웹 parity 4단계(MCP Apps 위젯): 로컬 호스트(Claude Desktop 등)가 initialize 에 선언한 능력(extensions
+    // 'io.modelcontextprotocol/ui' 등)을 원격 initialize 에 그대로 전달한다. 원격 연결은 로컬 initialize 뒤 첫 요청 때 맺으므로 그때 읽을 수 있다.
+    const client = new Client({ name: SERVER_NAME, version }, { capabilities: server.getClientCapabilities() ?? {} });
     const transport = new StreamableHTTPClientTransport(config.endpoint, {
       requestInit: {
         headers: {
@@ -272,7 +280,8 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
 
   const server = new Server(
     { name: SERVER_NAME, title: SERVER_TITLE, version },
-    { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS },
+    // resources: 원격 ui:// 위젯 리소스(MCP Apps, 2026-12-08 웹 parity 4단계)를 resources/list·read 로 그대로 넘긴다
+    { capabilities: { tools: { listChanged: true }, resources: {} }, instructions: INSTRUCTIONS },
   );
 
   /** 키 거절을 기록하고 안내 모드로 바꾼다. notify 면 클라이언트에 툴 목록이 바뀌었다고 알린다(tools/call 도중 거절). */
@@ -305,6 +314,50 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       }
       throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
     }
+  });
+
+  /**
+   * 원격 resources/* 를 그대로 넘기는 공통 처리. 안내 모드(키 거절)에서는 빈 목록·리소스 없음.
+   * 원격이 resources 능력을 선언하지 않았으면(위젯 이전 서버) 목록은 비우고 읽기는 InvalidParams: 호스트(basic-host 등)가 연결 때 부르는
+   * resources/list 가 Method not found 로 연결 전체를 깨지 않게(2026-12-09 4단계 A2).
+   */
+  const forwardResources = async <T>(
+    method: 'resources/list' | 'resources/read' | 'resources/templates/list',
+    params: unknown,
+    schema: Parameters<Client['request']>[1],
+    signal: AbortSignal,
+    empty: () => T,
+  ): Promise<T> => {
+    try {
+      const client = await getRemote();
+      if (!client.getServerCapabilities()?.resources) return empty();
+      return (await client.request({ method, params: params as Record<string, unknown> | undefined }, schema, { signal })) as T;
+    } catch (error) {
+      if (isRemoteRpcError(error)) throw error;
+      await closeRemote();
+      if (isUnauthorized(error)) {
+        reject(error, true);
+        throw new McpError(ErrorCode.InvalidRequest, rejection?.detail ?? describeKeyProblem('REJECTED'));
+      }
+      throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
+    }
+  };
+
+  // MCP Apps(ui:// 위젯) 리소스: 호스트가 tools/list 의 _meta.ui.resourceUri 를 보고 resources/read 로 위젯 HTML 을 읽는다.
+  server.setRequestHandler(ListResourcesRequestSchema, async (request, extra) => {
+    if (rejection) return { resources: [] };
+    return forwardResources('resources/list', request.params, ListResourcesResultSchema, extra.signal, () => ({ resources: [] }));
+  });
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async (request, extra) => {
+    if (rejection) return { resourceTemplates: [] };
+    return forwardResources('resources/templates/list', request.params, ListResourceTemplatesResultSchema, extra.signal, () => ({ resourceTemplates: [] }));
+  });
+  server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
+    const unavailable = (reason: string) => new McpError(ErrorCode.InvalidParams, `리소스를 읽을 수 없어요(${reason}): ${request.params.uri}`);
+    if (rejection) throw unavailable('안내 전용 모드');
+    return forwardResources('resources/read', request.params, ReadResourceResultSchema, extra.signal, () => {
+      throw unavailable('원격 서버에 리소스가 없음');
+    });
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {

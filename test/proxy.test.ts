@@ -21,6 +21,9 @@ import {
   TOOL_EXTRAS,
   startMockRemote,
   VALID_KEY,
+  WIDGET_HTML,
+  WIDGET_RESOURCE,
+  WIDGET_URI,
   type MockRemote,
 } from './mockRemote.js';
 
@@ -367,10 +370,11 @@ describe('원격 jober MCP 프록시', () => {
     const action = tools.find((tool) => tool.name === 'agent_action');
     const chat = tools.find((tool) => tool.name === 'agent_chat');
     expect(action?.outputSchema).toEqual(TOOL_EXTRAS.agent_action?.outputSchema);
-    expect(action?._meta).toEqual({ ui: { visibility: ['model', 'app'] } });
+    // 2026-12-09 4단계 A2: 위젯 리소스 주소(resourceUri)도 그대로(호스트가 이 주소로 resources/read 해 위젯을 그린다)
+    expect(action?._meta).toEqual({ ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } });
     expect(chat?.outputSchema).toEqual(TOOL_EXTRAS.agent_chat?.outputSchema);
     // 2026-12-08 ccg-rev R1 #18: agent_chat 도 같은 가시성(_meta.ui.visibility), 필수 칸은 서버 정본(actionContract.js)과 같은 목록(축약본 아님)
-    expect(chat?._meta).toEqual({ ui: { visibility: ['model', 'app'] } });
+    expect(chat?._meta).toEqual({ ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } });
     expect((action?.outputSchema as { required?: string[] })?.required).toEqual(['notice', 'text', 'sessionId', 'campaignUuid', 'choices', 'continueUrl', 'previewUrl', 'previewAttached', 'op', 'ok', 'nextCardVariants']);
     // SDK 클라이언트 callTool 은 listTools 의 outputSchema 로 structuredContent 를 검증한다(프록시를 지난 결과가 계약을 지킨다)
     const result = await client.callTool({ name: 'agent_action', arguments: { op: 'RECIPIENTS_PREVIEW', campaignUuid: 'c-1', args: { source: 'FILE' } } });
@@ -382,6 +386,54 @@ describe('원격 jober MCP 프록시', () => {
     const forwarded = remote.requests.map((request) => request.body as { method?: string; params?: { name?: string; arguments?: unknown } });
     expect(forwarded.find((body) => body.method === 'tools/call' && body.params?.name === 'agent_action')?.params?.arguments)
       .toEqual({ op: 'RECIPIENTS_PREVIEW', campaignUuid: 'c-1', args: { source: 'FILE' } });
+  });
+
+  it('MCP Apps 위젯(2026-12-08~09 웹 parity 4단계): resources/list·resources/read 를 원격으로 그대로 넘기고 ui:// 리소스의 mimeType·_meta.ui(csp 등)를 잃지 않는다', async () => {
+    const client = await open(remote.url);
+    expect(client.getServerCapabilities()?.resources).toEqual({});
+    const listed = await client.listResources();
+    expect(listed.resources).toEqual([WIDGET_RESOURCE]);
+    const templates = await client.listResourceTemplates();
+    expect(templates.resourceTemplates).toEqual([]);
+    const read = await client.readResource({ uri: WIDGET_RESOURCE.uri });
+    expect(read.contents).toEqual([{ uri: WIDGET_RESOURCE.uri, mimeType: 'text/html;profile=mcp-app', text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }]);
+    const forwarded = remote.requests.map((request) => request.body as { method?: string; params?: unknown });
+    expect(forwarded.find((body) => body.method === 'resources/read')?.params).toEqual({ uri: WIDGET_RESOURCE.uri });
+    await expect(client.readResource({ uri: 'ui://jober/none' })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+  });
+
+  it('로컬 호스트가 initialize 에 선언한 능력(extensions io.modelcontextprotocol/ui)을 원격 initialize 에 그대로 전달한다(원격이 위젯 지원 호스트인지 알 수 있게)', async () => {
+    const proxy = createProxyServer(loadConfig({ JOBER_API_BASE: remote.url, JOBER_API_KEY: VALID_KEY }), VERSION);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await proxy.server.connect(serverTransport);
+    const uiCapability = { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } };
+    const client = new Client({ name: 'apps-host', version: '0.0.0' }, { capabilities: { extensions: uiCapability } as Record<string, unknown> });
+    await client.connect(clientTransport);
+    opened.push({ client, proxy });
+    await client.listResources();
+    const init = remote.requests.map((request) => request.body as { method?: string; params?: { capabilities?: Record<string, unknown> } }).find((body) => body.method === 'initialize');
+    expect(init?.params?.capabilities?.extensions).toEqual(uiCapability);
+  });
+
+  it('원격이 resources 능력을 선언하지 않으면(위젯 이전 서버) 목록은 비고 읽기는 InvalidParams 다(호스트 연결이 Method not found 로 깨지지 않게)', async () => {
+    remote.withoutResources = true;
+    const client = await open(remote.url);
+    expect(client.getServerCapabilities()?.resources).toEqual({});
+    expect((await client.listResources()).resources).toEqual([]);
+    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+    await expect(client.readResource({ uri: WIDGET_RESOURCE.uri })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    // 원격에는 resources/* 를 보내지 않는다
+    const methods = remote.requests.map((request) => (request.body as { method?: string }).method);
+    expect(methods.filter((method) => method?.startsWith('resources/'))).toEqual([]);
+    // 툴은 그대로 쓴다
+    expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+  });
+
+  it('안내 모드(키 거절)에서는 resources/list 가 비어 있고 resources/read 는 오류다', async () => {
+    const client = await open(remote.url, 'jbr_live_WRONGKEY000000000000000000000000');
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
+    expect((await client.listResources()).resources).toEqual([]);
+    await expect(client.readResource({ uri: WIDGET_RESOURCE.uri })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
   });
 
   it('원격 tools/call 은 SDK 기본 60초가 아니라 넉넉한 시간(2분)을 기다리고 진행 알림이 오면 다시 센다', async () => {
@@ -609,7 +661,7 @@ describe('서버 사본 대조 상수(2026-12-08 MCP 웹 parity 3단계 ccg-rev 
   // jober-api tests/routes/aiAgent/v2/agentParityContract.specs.js 의 같은 상수와 짝. 서버가 INSTRUCTIONS 나 agent_chat·agent_action outputSchema 칸을 바꾸면
   // 양쪽 상수가 같이 바뀌어야 하고, 한쪽만 고치면 그쪽 테스트가 먼저 깨진다(한쪽만 고쳐도 둘 다 통과하던 사각지대 제거).
   const INSTRUCTIONS_SHA256 = '164e252866f7287ac40b991246fc0fe0c5166023b90a48531a7dddd541af9ffa';
-  const ACTION_CONTRACT_SHA256 = '21d982932b06f35d638aeeb047f1db5d9ce12036a22fe4433cdeb68f5017677a';
+  const ACTION_CONTRACT_SHA256 = '69ef0853fbff86f3e9343bd58a9d85e39827f9732fea0c078988a0c7dc1a8c3d';
   const sorted = (list: string[]) => [...list].sort();
   const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
 
@@ -655,10 +707,10 @@ describe('배포 메타데이터', () => {
     expect(readme).toContain('https://github.com/jober-lab/jober-mcp/releases/latest/download/jober-mcp.mcpb');
   });
 
-  it('버전(0.8.0)·io.jober 이름공간·검색 키워드(알림톡)·가입 링크(client=registry)를 싣는다', () => {
+  it('버전(0.9.0)·io.jober 이름공간·검색 키워드(알림톡)·가입 링크(client=registry)를 싣는다', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     const server = JSON.parse(readFileSync(new URL('../server.json', import.meta.url), 'utf8'));
-    expect(pkg.version).toBe('0.8.0');
+    expect(pkg.version).toBe('0.9.0');
     expect(server.name).toBe('io.jober/jober-mcp');
     // 0.6.1: description 은 검색 키워드 자리로 쓰고, 가입 링크는 JOBER_API_KEY 설명에만 둔다
     expect(server.description).toContain('KakaoTalk AlimTalk');

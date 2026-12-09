@@ -2,7 +2,15 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 
 // 서버 키 모양과 같게 jbr_live_ + base62 32자(로컬 형식 검사 통과)
 export const VALID_KEY = 'jbr_live_TESTKEY0000000000000000000000000';
@@ -76,6 +84,28 @@ export const AGENT_CHAT_DATA = {
   previewUrl: 'https://api.jober.io/ai-agent/v2/public/preview/test',
   previewAttached: true,
 };
+// MCP Apps 위젯(2026-12-09 웹 parity 4단계 A2): 서버는 agent_chat·agent_action 툴 _meta.ui 에 위젯 리소스 주소(resourceUri)와 가시성을 싣는다
+// (jober-api routes/mcp/widget/agentCard.js toolUiMeta, 주소 = ui://jober/agent-card.v<html sha256 앞 8자>)
+export const WIDGET_URI = 'ui://jober/agent-card.v3cace021';
+// 원격 MCP Apps 위젯 리소스(jober-api routes/mcp/widget/agentCard.js, 2026-12-09 웹 parity 4단계 A2) 모양: ui:// 주소에 html sha256 앞 8자, mimeType 은
+// 스펙 2026-01-26 의 'text/html;profile=mcp-app', _meta.ui 에 csp(connectDomains 비움: 모든 데이터는 tools/call, resourceDomains = 글꼴·알림톡 그림·채널 프로필)·
+// prefersBorder(위젯이 카드 테두리를 직접 그린다)·domain(ChatGPT). 서버 값을 바꾸면 여기도 같이 바꾼다
+export const WIDGET_RESOURCE = {
+  uri: WIDGET_URI,
+  name: 'jober-agent-card',
+  title: '자버 AI 에이전트 카드',
+  description: 'agent_chat·agent_action 결과(_meta jober/turn·jober/action)를 자버 웹과 같은 카드·버튼·알림톡 미리보기로 그리는 MCP Apps 위젯(한 파일 HTML)',
+  mimeType: 'text/html;profile=mcp-app',
+  _meta: {
+    ui: {
+      csp: { connectDomains: [], resourceDomains: ['https://jober.io', 'https://mud-kage.kakao.com', 'https://k.kakaocdn.net'] },
+      prefersBorder: false,
+      domain: 'https://jober.io',
+    },
+  },
+};
+export const WIDGET_HTML = '<!doctype html><html><body><div id="root">mock widget</div></body></html>';
+
 export function agentChatResult(args: Record<string, unknown>) {
   return {
     content: [
@@ -148,7 +178,7 @@ const COMMON_OUTPUT_PROPERTIES = {
   scopeDenied: SCOPE_DENIED_SCHEMA,
 };
 const COMMON_OUTPUT_REQUIRED = ['notice', 'text', 'sessionId', 'campaignUuid', 'choices', 'continueUrl', 'previewUrl', 'previewAttached'];
-const UI_VISIBILITY_META = { ui: { visibility: ['model', 'app'] } };
+const UI_VISIBILITY_META = { ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } };
 export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
   agent_chat: {
     outputSchema: {
@@ -176,6 +206,8 @@ export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
         campaignStatus: NULLABLE_STRING,
         // 예산이 모자라 다음 카드·선택지를 뺀 결과(서버 actionContract agentActionOutput.webStep 과 같게, 3단계 ccg-rev R4 #9a)
         webStep: { type: 'boolean' },
+        // 행동이 시작한 안내 페이지 잡(서버 agentActionOutput.jobUuid, 2026-12-09 4단계 A2 선언)
+        jobUuid: { type: 'string' },
       },
       required: [...COMMON_OUTPUT_REQUIRED, 'op', 'ok', 'nextCardVariants'],
     },
@@ -214,11 +246,16 @@ export interface MockRemote {
   guide: GuideResponse | undefined;
   /** 공개 안내 요청 기록 */
   guideRequests: Array<{ url: string; authorization: string | undefined }>;
+  /** true 면 resources 능력·핸들러 없이 뜬다(위젯 이전 원격 서버 재현) */
+  withoutResources: boolean;
   close(): Promise<void>;
 }
 
-function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined }): Server {
-  const server = new Server({ name: 'mock-jober-remote', version: '0.0.0' }, { capabilities: { tools: {} } });
+function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined; withoutResources: boolean }): Server {
+  const server = new Server(
+    { name: 'mock-jober-remote', version: '0.0.0' },
+    { capabilities: mock.withoutResources ? { tools: {} } : { tools: {}, resources: {} } },
+  );
   server.setRequestHandler(ListToolsRequestSchema, (request) => {
     const start = request.params?.cursor === 'page2' ? PAGE_SIZE : 0;
     const tools = CONTRACT_TOOLS.slice(start, start + PAGE_SIZE).map((name) => ({
@@ -229,6 +266,14 @@ function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | unde
     }));
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
   });
+  if (!mock.withoutResources) {
+    server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [WIDGET_RESOURCE] }));
+    server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
+    server.setRequestHandler(ReadResourceRequestSchema, (request) => {
+      if (request.params.uri !== WIDGET_RESOURCE.uri) throw new McpError(ErrorCode.InvalidParams, `Unknown resource: ${request.params.uri}`);
+      return { contents: [{ uri: WIDGET_RESOURCE.uri, mimeType: WIDGET_RESOURCE.mimeType, text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }] };
+    });
+  }
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args = {} } = request.params;
     if (!CONTRACT_TOOLS.includes(name)) {
@@ -286,6 +331,7 @@ export async function startMockRemote(): Promise<MockRemote> {
     toolDelayMs: 0,
     progressEveryMs: undefined as number | undefined,
     guide: undefined as GuideResponse | undefined,
+    withoutResources: false,
   };
 
   const httpServer = http.createServer((req, res) => {
