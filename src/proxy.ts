@@ -90,6 +90,41 @@ export function describeToolCallTimeout(toolName: string, timeoutMs: number): st
   );
 }
 
+/** 요청이 서버에 닿기 전에 실패한 전송 오류 코드(연결 거부·주소 없음) */
+const NOT_DELIVERED_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+
+/**
+ * 보낸 tools/call 이 실패했을 때 서버에서 실행됐을 수 있는지. 4xx(인증·권한·레이트리밋·주소)는 툴 실행 전에 거절되므로 아니고,
+ * 5xx·응답 도중 끊김·연결 종료는 실행됐을 수 있다(A3a 리뷰 1라운드).
+ */
+export function mayHaveRun(error: unknown): boolean {
+  if (error instanceof StreamableHTTPError) {
+    const status = error.code ?? 0;
+    return status >= 500 || status <= 0;
+  }
+  if (error instanceof McpError) return error.code === ErrorCode.ConnectionClosed;
+  const cause = error instanceof Error && isRecord(error.cause) ? error.cause : undefined;
+  return !(cause && typeof cause.code === 'string' && NOT_DELIVERED_CODES.has(cause.code));
+}
+
+/** 보낸 tools/call 의 응답을 받지 못한 이유(서버 오류·도중 끊김) */
+function describeLostResponse(error: unknown, toolName: string): string {
+  if (error instanceof StreamableHTTPError && (error.code ?? 0) >= 500) {
+    return `원격 jober MCP 서버 오류(HTTP ${error.code})로 ${toolName} 결과를 받지 못했어요. / The remote returned HTTP ${error.code} for ${toolName}.`;
+  }
+  const reason = truncate(error instanceof Error ? error.message : String(error), 120);
+  return `원격 jober MCP 와의 연결이 도중에 끊겨 ${toolName} 결과를 받지 못했어요(${reason}). / The connection dropped before the ${toolName} result arrived.`;
+}
+
+/** 결과를 못 받은 tools/call 의 실행 여부 확인 안내(자동 재시도하지 않는다, 중복 발송 방지) */
+export function describeUnknownOutcome(toolName: string): string {
+  return (
+    `서버에서는 ${toolName} 이(가) 실행됐을 수 있으니 같은 요청을 바로 다시 보내지 말고 먼저 실행 여부를 확인하세요` +
+    '(발송·예약이면 get_campaign·list_campaigns, 대화면 자버 웹 /ai/agent 대화 목록). / ' +
+    `${toolName} may have run on the server; check its state (get_campaign, list_campaigns) before retrying.`
+  );
+}
+
 /** 원격이 JSON-RPC 오류로 응답한 경우(툴 인자 오류 등). 그대로 전달한다. */
 function isRemoteRpcError(error: unknown): error is McpError {
   return error instanceof McpError && error.code !== ErrorCode.ConnectionClosed;
@@ -247,11 +282,21 @@ export interface ProxyServer {
 
 /**
  * stdio 쪽에 붙일 MCP 서버를 만든다. tools/list·tools/call 을 원격 jober MCP(Streamable HTTP)로 그대로 넘긴다.
- * 원격 연결은 첫 요청 때 맺고, 전송 오류가 나면 끊어서 다음 요청에서 다시 연결한다.
+ * 원격 연결은 첫 요청 때 맺는다. 요청 하나가 실패해도 같이 떠 있는 요청은 끊지 않는다(키 거절·전송 오류면 다음 요청부터 새 연결, withRemote).
  * 부작용이 있는 툴(submit_send 등)이 중복 실행되지 않도록 실패한 호출은 자동 재시도하지 않는다.
  */
+/** 원격 연결 하나(공유 Client)와 그 위에 떠 있는 요청 수 */
+interface RemoteConnection {
+  client: Promise<Client>;
+  active: number;
+  /** 새 요청에 더 쓰지 않음(떠 있는 요청이 끝나면 닫는다) */
+  retired: boolean;
+  closed: boolean;
+}
+
 export function createProxyServer(config: ProxyConfig, version: string, proxyOptions: ProxyOptions = {}): ProxyServer {
-  let remote: Promise<Client> | undefined;
+  let remote: RemoteConnection | undefined;
+  const connections = new Set<RemoteConnection>();
   // 2026-11-18(P0-4): 원격이 키를 거절(401)하면 안내 전용 모드로 바꾼다(tools/list = get_started 1개). 키를 바꾸려면 다시 시작해야 하므로 되돌리지 않는다.
   let rejection: { problem: KeyProblem; detail: string } | undefined;
   let listChangedSent = false;
@@ -275,6 +320,8 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
         headers: {
           Authorization: `Bearer ${config.apiKey}`,
           'User-Agent': `${SERVER_NAME}/${version}`,
+          // 위젯 수동 끄기(JOBER_WIDGET=off·JOBER_API_BASE ?widget=off → jober-api routes/mcp/widget/agentCard.js widgetOptOutOf, A3a 리뷰 1라운드)
+          ...(config.widgetOff ? { 'X-Jober-Widget': 'off' } : {}),
         },
       },
     });
@@ -287,23 +334,65 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     }
   };
 
-  const getRemote = (): Promise<Client> => {
+  const getRemote = (): RemoteConnection => {
     if (!remote) {
-      const pending = connectRemote();
-      remote = pending;
-      pending.catch(() => {
-        if (remote === pending) remote = undefined;
+      const connection: RemoteConnection = { client: connectRemote(), active: 0, retired: false, closed: false };
+      remote = connection;
+      connections.add(connection);
+      connection.client.catch(() => {
+        if (remote === connection) remote = undefined;
+        connections.delete(connection);
       });
     }
     return remote;
   };
 
-  const closeRemote = async (): Promise<void> => {
-    const current = remote;
-    remote = undefined;
-    if (current) {
-      await current.then((client) => client.close()).catch(() => undefined);
+  const closeConnection = async (connection: RemoteConnection): Promise<void> => {
+    if (connection.closed) return;
+    connection.closed = true;
+    connections.delete(connection);
+    await connection.client.then((client) => client.close()).catch(() => undefined);
+  };
+
+  /**
+   * 이 연결을 새 요청에 더 쓰지 않는다(다음 요청은 새로 연결). 이미 떠 있는 요청은 끊지 않고 다 끝난 뒤 닫는다.
+   * 그사이 새로 맺은 연결은 건드리지 않는다(연결 단위로만 은퇴, A3a 리뷰 1라운드 Gemini medium ①).
+   */
+  const retire = (connection: RemoteConnection): void => {
+    if (remote === connection) remote = undefined;
+    connection.retired = true;
+    if (connection.active === 0) void closeConnection(connection);
+  };
+
+  /**
+   * 원격 요청 하나를 보낸다. 2026-12-10 A3a 리뷰 1라운드(Codex high·Claude M1·M2·Gemini medium): 요청 하나의 실패로 공유 연결을 닫으면
+   * 같이 처리 중이던 tools/call(발송·예약 포함)까지 끊겨, 서버에서는 실행됐는데 사용자는 '연결할 수 없습니다'만 받고 다시 시도해 중복 발송될 수 있다.
+   * 원격 /mcp 는 stateless(세션 없음)이고 SDK 전송은 요청마다 따로 POST 하므로 HTTP 오류 응답 뒤에도 같은 연결을 써도 된다.
+   * - HTTP 오류 응답(401 제외: 403·404·429·5xx)·JSON-RPC 오류·시간 초과: 연결 유지(그 요청에만 오류)
+   * - 401(키 거절): 은퇴(새 요청은 처리기 앞에서 안내 모드로 가고, 떠 있던 요청은 끝까지 받는다)
+   * - 그 밖의 전송 오류(네트워크 끊김·3.1MB 본문 도중 끊김 등): 은퇴(다음 요청은 새로 연결, 떠 있던 요청은 끊지 않음)
+   * onSent 는 원격 연결(initialize)이 끝나 이 요청을 실제로 보낼 때 부른다(그 전에 실패하면 서버에서 실행되지 않았다).
+   */
+  const withRemote = async <T>(run: (client: Client) => Promise<T>, onSent?: () => void): Promise<T> => {
+    const connection = getRemote();
+    connection.active += 1;
+    try {
+      const client = await connection.client;
+      onSent?.();
+      return await run(client);
+    } catch (error) {
+      if (isUnauthorized(error) || !(error instanceof StreamableHTTPError || error instanceof McpError)) retire(connection);
+      throw error;
+    } finally {
+      connection.active -= 1;
+      if (connection.retired && connection.active === 0) void closeConnection(connection);
     }
+  };
+
+  /** 모든 원격 연결을 닫는다(로컬 클라이언트 종료 때만. 떠 있는 요청도 끝낸다) */
+  const closeRemote = async (): Promise<void> => {
+    remote = undefined;
+    await Promise.all([...connections].map((connection) => closeConnection(connection)));
   };
 
   const server = new Server(
@@ -330,22 +419,20 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
   server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
     if (rejection) return { tools: [GUIDE_TOOL] };
     try {
-      const client = await getRemote();
-      const listed = await client.request({ method: 'tools/list', params: request.params }, ListToolsResultSchema, {
-        signal: extra.signal,
-      });
+      const listed = await withRemote((client) =>
+        client.request({ method: 'tools/list', params: request.params }, ListToolsResultSchema, { signal: extra.signal }),
+      );
+      // 이 목록을 기다리는 사이 다른 요청이 키 거절을 받았으면(그때는 toolsListed=false 라 목록 변경 알림이 나가지 않았다) 원격 목록 대신 안내 모드
+      // (A3a 리뷰 1라운드 Gemini medium: 24개 툴이 남고 알림도 없어 안내 모드로 안 바뀌는 경합)
+      if (rejectedNow()) return { tools: [GUIDE_TOOL] };
       toolsListed = true;
       return listed;
     } catch (error) {
       if (isRemoteRpcError(error)) throw error;
-      // 거절은 연결을 닫기 전에 기록한다: 닫으면 같이 떠 있던 요청이 바로 끊기고, 그 요청이 거절 상태를 봐야 안내 모드로 답한다(A3)
       if (isUnauthorized(error)) {
         reject(error, false);
-        await closeRemote();
         return { tools: [GUIDE_TOOL] };
       }
-      await closeRemote();
-      // 같이 돌던 다른 요청이 키 거절로 공유 연결을 닫아 이 요청이 끊겼으면(ConnectionClosed) 오류가 아니라 안내 모드(A3)
       if (rejectedNow()) return { tools: [GUIDE_TOOL] };
       throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
     }
@@ -368,19 +455,22 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     empty: () => T,
   ): Promise<T> => {
     try {
-      const client = await getRemote();
-      return (await client.request({ method, params: params as Record<string, unknown> | undefined }, schema, { signal })) as T;
+      const result = (await withRemote((client) =>
+        client.request({ method, params: params as Record<string, unknown> | undefined }, schema, { signal }),
+      )) as T;
+      // 목록을 기다리는 사이 키가 거절됐으면 안내 모드와 같게 빈 목록(읽기는 이미 받은 위젯 본문을 그대로 준다)
+      if (method !== 'resources/read' && rejectedNow()) return empty();
+      return result;
     } catch (error) {
       if (error instanceof McpError && error.code === ErrorCode.MethodNotFound) return empty();
       if (isRemoteRpcError(error)) throw error;
       if (isUnauthorized(error)) {
         reject(error, true);
-        await closeRemote();
         return empty();
       }
-      await closeRemote();
-      // 같이 돌던 다른 요청이 키 거절로 공유 연결을 닫아 끊겼으면 안내 모드 답(목록은 빈 목록, 읽기는 안내 전용 모드 오류)
+      // 실패한 사이 키가 거절됐으면 안내 모드 답(목록은 빈 목록, 읽기는 안내 전용 모드 오류)
       if (rejectedNow()) return empty();
+      // 이 요청만 실패(403·429·5xx·3.1MB 본문 도중 끊김 등). 같이 떠 있는 tools/call 은 끊지 않는다
       throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
     }
   };
@@ -416,10 +506,15 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
         void extra.sendNotification({ method: 'notifications/progress', params: { ...progress, progressToken } });
       };
     }
+    let sent = false;
     try {
-      const client = await getRemote();
       // CallToolResultSchema 는 느슨한(loose) 결과 스키마라 structuredContent·_meta(예: agent_chat 의 'jober/turn')·image 를 그대로 둔다(test/proxy.test.ts)
-      return await client.request({ method: 'tools/call', params: request.params }, CallToolResultSchema, options);
+      return await withRemote(
+        (client) => client.request({ method: 'tools/call', params: request.params }, CallToolResultSchema, options),
+        () => {
+          sent = true;
+        },
+      );
     } catch (error) {
       // 시간 초과는 연결 문제가 아니므로 연결은 그대로 두고, 중복 실행이 없게 재시도 대신 상태 확인을 안내한다
       if (error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
@@ -428,32 +523,25 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       if (isRemoteRpcError(error)) throw error;
       if (isUnauthorized(error)) {
         const { detail } = reject(error, true);
-        await closeRemote();
         return {
           content: [{ type: 'text', text: `${detail} (지금부터 안내 전용 모드: get_started 만 쓸 수 있어요)` }],
           isError: true,
         };
       }
-      await closeRemote();
-      // 같이 돌던 다른 요청이 키 거절로 연결을 닫아 이 호출의 응답을 못 받았다(원격에서는 끝났을 수 있다). 연결 불가가 아니라 거절 사유와 확인 안내(A3)
+      // 서버에 닿은 뒤 응답을 못 받았으면(5xx·도중 끊김·연결 종료) 실행됐을 수 있다: '연결할 수 없습니다' 대신 실행 여부 확인 안내(중복 발송 방지)
+      const unknownOutcome = sent && mayHaveRun(error);
       const late = rejectedNow();
       if (late) {
+        const outcome = unknownOutcome ? ` ${request.params.name} 결과는 받지 못했어요. ${describeUnknownOutcome(request.params.name)}` : '';
         return {
-          content: [
-            {
-              type: 'text',
-              text:
-                `${late.detail} 이 ${request.params.name} 호출의 결과는 받지 못했어요(서버에서는 끝났을 수 있어요). ` +
-                '(지금부터 안내 전용 모드: get_started 만 쓸 수 있어요)',
-            },
-          ],
+          content: [{ type: 'text', text: `${late.detail}${outcome} (지금부터 안내 전용 모드: get_started 만 쓸 수 있어요)` }],
           isError: true,
         };
       }
-      return {
-        content: [{ type: 'text', text: describeRemoteError(error, config.endpoint, config.apiKey, mcpb) }],
-        isError: true,
-      };
+      const text = unknownOutcome
+        ? `${describeLostResponse(error, request.params.name)} ${describeUnknownOutcome(request.params.name)}`
+        : describeRemoteError(error, config.endpoint, config.apiKey, mcpb);
+      return { content: [{ type: 'text', text }], isError: true };
     }
   });
 

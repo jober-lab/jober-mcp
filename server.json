@@ -31,6 +31,11 @@
           "description": "Jober API base URL. The proxy connects to <base>/mcp.",
           "isRequired": false,
           "default": "https://api.jober.io"
+        },
+        {
+          "name": "JOBER_WIDGET",
+          "description": "Set to off to turn off the MCP Apps widget (card UI) for hosts that cannot render it. Sends X-Jober-Widget: off to the remote.",
+          "isRequired": false
         }
       ]
     }

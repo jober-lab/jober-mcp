@@ -13,6 +13,11 @@ export interface ProxyConfig {
   endpoint: URL;
   /** Authorization: Bearer 로 보낼 API 키 */
   apiKey: string;
+  /**
+   * 원격에 위젯(MCP Apps) 끄기를 알릴지(`X-Jober-Widget: off`). JOBER_WIDGET=off 또는 JOBER_API_BASE 의 `?widget=off`.
+   * 위젯을 못 그리는 호스트(Claude Code·Cursor 등)에서 툴 resourceUri·결과 display(채널 조회)를 끄는 수동 스위치(A3a 리뷰 1라운드 Codex medium·Claude L3)
+   */
+  widgetOff?: boolean;
 }
 
 export class ConfigError extends Error {
@@ -50,7 +55,23 @@ export function resolveEndpoint(apiBase: string | undefined): URL {
   return url;
 }
 
-/** 키가 없거나 MCP 에서 쓸 수 없는 모양일 때의 이유. 안내 전용 모드로 시작한다. */
+// 위젯 끄기 값(jober-api routes/mcp/widget/agentCard.js WIDGET_OFF_VALUE 와 같게)
+const WIDGET_OFF_VALUE = /^(off|0|false)$/i;
+
+/**
+ * 원격 위젯을 끌지. JOBER_WIDGET=off(0·false) 또는 JOBER_API_BASE 에 붙인 `?widget=off`.
+ * resolveEndpoint 는 쿼리를 지우므로(키가 실리는 요청 주소를 고정) 허용한 이 값만 읽어 헤더 `X-Jober-Widget: off` 로 바꿔 보낸다.
+ */
+export function widgetOffOf(env: NodeJS.ProcessEnv): boolean {
+  if (WIDGET_OFF_VALUE.test((env.JOBER_WIDGET ?? '').trim())) return true;
+  try {
+    const query = new URL((env.JOBER_API_BASE ?? '').trim()).searchParams.get('widget');
+    return query !== null && WIDGET_OFF_VALUE.test(query.trim());
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 키가 없거나 MCP 에서 쓸 수 없는 이유. 안내 전용 모드로 시작(또는 전환)한다.
  * - MISSING·INVALID_FORMAT·COMPANY_KEY: 시작할 때 모양으로 판정
@@ -98,7 +119,7 @@ export function resolveGettingStartedUrl(endpoint: URL): URL {
 export function loadStartupConfig(env: NodeJS.ProcessEnv): StartupConfig {
   const endpoint = resolveEndpoint(env.JOBER_API_BASE);
   const key = checkApiKey(env.JOBER_API_KEY);
-  if (key.ok) return { mode: 'proxy', config: { endpoint, apiKey: key.apiKey } };
+  if (key.ok) return { mode: 'proxy', config: { endpoint, apiKey: key.apiKey, ...(widgetOffOf(env) ? { widgetOff: true } : {}) } };
   return { mode: 'guide', config: { endpoint, gettingStartedUrl: resolveGettingStartedUrl(endpoint), keyProblem: key.problem } };
 }
 

@@ -7,7 +7,7 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { checkApiKey, ConfigError, KEY_ISSUE_URL, loadConfig, loadStartupConfig, resolveEndpoint } from '../src/config.js';
+import { checkApiKey, ConfigError, KEY_ISSUE_URL, loadConfig, loadStartupConfig, resolveEndpoint, widgetOffOf } from '../src/config.js';
 import { createGuideServer } from '../src/guideMode.js';
 import { createProxyServer, remoteCapabilitiesOf, REMOTE_TOOL_CALL_TIMEOUT_MS, type ProxyOptions, type ProxyServer } from '../src/proxy.js';
 import {
@@ -16,6 +16,7 @@ import {
   AGENT_CHAT_DATA,
   AGENT_CHAT_PNG,
   AGENT_CHAT_TURN_META,
+  agentActionResult,
   agentChatResult,
   CONTRACT_TOOLS,
   PAGE_SIZE,
@@ -69,6 +70,21 @@ describe('resolveEndpoint / loadConfig', () => {
   it('JOBER_API_KEY 가 없으면 키 발급 위치를 안내한다', () => {
     expect(() => loadConfig({})).toThrow(KEY_ISSUE_URL);
   });
+
+  it('[A3a] 위젯 끄기: JOBER_WIDGET=off(0·false) 또는 JOBER_API_BASE 의 ?widget=off 만 켜고, 주소의 쿼리는 지운다', () => {
+    expect(widgetOffOf({})).toBe(false);
+    expect(widgetOffOf({ JOBER_WIDGET: 'off' })).toBe(true);
+    expect(widgetOffOf({ JOBER_WIDGET: ' FALSE ' })).toBe(true);
+    expect(widgetOffOf({ JOBER_WIDGET: '0' })).toBe(true);
+    expect(widgetOffOf({ JOBER_WIDGET: 'on' })).toBe(false);
+    expect(widgetOffOf({ JOBER_API_BASE: 'https://api.jober.io/mcp?widget=off' })).toBe(true);
+    expect(widgetOffOf({ JOBER_API_BASE: 'https://api.jober.io/mcp?widget=on' })).toBe(false);
+    expect(widgetOffOf({ JOBER_API_BASE: 'not a url' })).toBe(false);
+    const viaQuery = loadConfig({ JOBER_API_BASE: 'https://api.jober.io/mcp?widget=off&x=1', JOBER_API_KEY: VALID_KEY });
+    expect(viaQuery).toMatchObject({ widgetOff: true });
+    expect(viaQuery.endpoint.toString()).toBe('https://api.jober.io/mcp');
+    expect(loadConfig({ JOBER_API_KEY: VALID_KEY }).widgetOff).toBeUndefined();
+  });
 });
 
 describe('원격 jober MCP 프록시', () => {
@@ -107,7 +123,22 @@ describe('원격 jober MCP 프록시', () => {
     for (const request of remote.requests) {
       expect(request.authorization).toBe(`Bearer ${VALID_KEY}`);
       expect(request.userAgent).toBe(`jober-mcp/${VERSION}`);
+      // 위젯 끄기를 설정하지 않았으면 끄기 헤더를 보내지 않는다
+      expect(request.widgetHeader).toBeUndefined();
     }
+  });
+
+  it('[A3a] JOBER_WIDGET=off 면 모든 원격 요청에 X-Jober-Widget: off 를 실어 원격이 위젯(resourceUri·display)을 끈다', async () => {
+    const proxy = createProxyServer(loadConfig({ JOBER_API_BASE: remote.url, JOBER_API_KEY: VALID_KEY, JOBER_WIDGET: 'off' }), VERSION);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await proxy.server.connect(serverTransport);
+    const client = new Client({ name: 'local-test-client', version: '0.0.0' });
+    await client.connect(clientTransport);
+    opened.push({ client, proxy });
+    await client.listTools();
+    await client.listResources();
+    expect(remote.requests.length).toBeGreaterThan(0);
+    for (const request of remote.requests) expect(request.widgetHeader).toBe('off');
   });
 
   it('instructions 는 확인 해시·멱등키 계약을 안내하고 사람 승인 의무를 두지 않는다(D6)', async () => {
@@ -480,16 +511,24 @@ describe('원격 jober MCP 프록시', () => {
   });
 
   // A3(A2 리뷰 2라운드 Gemini #3-1·Codex medium): 배포 과도기에 위젯 이전 인스턴스에 먼저 initialize 해도, 다음 요청이 위젯 인스턴스로 가면 위젯이 뜬다
-  it('[A3] 처음 붙은 원격 인스턴스에 resources 능력이 없어도 재시작 없이 다음 요청부터 원격 위젯 목록·읽기를 넘긴다(능력 고착 없음)', async () => {
+  // A3a 리뷰 1라운드 Codex medium: 위젯 이전 서버의 툴 목록에는 resourceUri 가 없다. 프록시는 다음 tools/list 를 새 인스턴스로 넘기지만
+  // 툴 목록을 연결 때 한 번만 읽는 호스트는 다시 읽을 때(재연결)까지 위젯을 띄우지 않는다(routes/mcp/README.md 배포 순서)
+  it('[A3] 처음 붙은 원격 인스턴스에 resources 능력이 없어도 재시작 없이 다음 요청부터 원격 위젯 목록·읽기를 넘긴다(능력 고착 없음, 툴 목록은 다시 읽어야 주소가 생김)', async () => {
     remote.withoutResources = true;
     const client = await open(remote.url);
-    expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+    const before = (await client.listTools()).tools;
+    expect(before.length).toBeGreaterThan(1);
+    // 위젯 이전 인스턴스가 준 첫 툴 목록에는 위젯 주소가 없다
+    expect(before.some((tool) => (tool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri)).toBe(false);
     expect((await client.listResources()).resources).toEqual([]);
     // 같은 원격 연결(initialize 다시 안 함)에서 다음 요청은 위젯을 아는 인스턴스로
     remote.withoutResources = false;
     expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
     expect((await client.listResourceTemplates()).resourceTemplates).toEqual([WIDGET_TEMPLATE]);
     expect((await client.readResource({ uri: WIDGET_URI })).contents[0]).toMatchObject({ uri: WIDGET_URI, text: WIDGET_HTML });
+    // 툴 목록을 다시 읽으면 위젯 주소가 생긴다(같은 원격 연결)
+    const relisted = await client.listTools();
+    expect(relisted.tools.find((tool) => tool.name === 'agent_chat')?._meta).toEqual({ ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } });
     const initializes = remote.requests.filter((request) => (request.body as { method?: string }).method === 'initialize');
     expect(initializes).toHaveLength(1);
   });
@@ -516,8 +555,14 @@ describe('원격 jober MCP 프록시', () => {
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
   });
 
-  it('[A3] 사용 중 키가 거절되면 같이 떠 있던 tools/call 은 연결 불가 안내가 아니라 거절 사유 + 결과를 못 받았다는 안내(안내 모드)', async () => {
+  // A3a 리뷰 1라운드(Codex high·Claude M1): 키 거절(401)이 와도 이미 서버에서 처리 중인 tools/call 은 끊지 않고 원격 결과를 그대로 받는다
+  // (옛 코드는 공유 연결을 닫아 '결과를 받지 못했어요'로 끝났다: 서버에서는 실행됐는데 사용자는 모르고 다시 시도 → 중복 발송 위험)
+  it('[A3a] 사용 중 키가 거절돼도 같이 떠 있던 tools/call 은 끊지 않고 원격 결과를 그대로 받고, 그 뒤 요청부터 안내 모드', async () => {
     const client = await open(remote.url);
+    let changed = 0;
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      changed += 1;
+    });
     expect((await client.listTools()).tools.length).toBeGreaterThan(1);
     remote.toolDelayMs = 400;
     const pendingCall = client.callTool({ name: 'agent_chat', arguments: { message: '휴강 안내' } });
@@ -526,10 +571,14 @@ describe('원격 jober MCP 프록시', () => {
     remote.forceBody = { error: 'invalid_token', jober: { reason: 'API_KEY_INVALID' } };
     expect((await client.listResources()).resources).toEqual([]);
     const result = await pendingCall;
-    expect(result.isError).toBe(true);
-    expect(firstText(result)).toContain('agent_chat 호출의 결과는 받지 못했어요');
-    expect(firstText(result)).toContain('안내 전용 모드');
-    expect(firstText(result)).not.toContain('연결할 수 없습니다');
+    expect(result.isError).toBeFalsy();
+    expect(result).toEqual(agentChatResult({ message: '휴강 안내' }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(changed).toBe(1);
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
+    const after = await client.callTool({ name: 'submit_send', arguments: {} });
+    expect(after.isError).toBe(true);
+    expect(firstText(after)).toContain('get_started');
   });
 
   it('[A3] 연결 직후 resources/list 가 먼저 401 이면(툴 목록을 받기 전) tools/list_changed 를 보내지 않는다', async () => {
@@ -726,7 +775,7 @@ describe('원격 jober MCP 프록시', () => {
     remote = await startMockRemote();
   });
 
-  it('일시 장애(503) 뒤에는 다시 연결해 정상 처리한다(자동 재시도는 하지 않음)', async () => {
+  it('일시 장애(503) 뒤에도 같은 연결로 정상 처리한다(자동 재시도는 하지 않고, 실행됐을 수 있으니 확인하라고 안내)', async () => {
     const client = await open(remote.url);
     expect((await client.callTool({ name: 'get_job', arguments: {} })).isError).toBeFalsy();
 
@@ -734,6 +783,8 @@ describe('원격 jober MCP 프록시', () => {
     const failed = await client.callTool({ name: 'get_job', arguments: {} });
     expect(failed.isError).toBe(true);
     expect(firstText(failed)).toContain('HTTP 503');
+    // 서버에 닿은 뒤 5xx 면 실행됐을 수 있다: 바로 다시 보내지 말고 확인(A3a)
+    expect(firstText(failed)).toContain('바로 다시 보내지 말고');
     const failedCalls = remote.requests.filter((r) => (r.body as { method?: string }).method === 'tools/call').length;
 
     remote.forceStatus = undefined;
@@ -742,6 +793,116 @@ describe('원격 jober MCP 프록시', () => {
     expect(recovered.structuredContent).toEqual({ tool: 'get_job', echo: { jobUuid: 'j-1' } });
     // 실패한 호출은 한 번만 전송되었다(재시도 없음): 성공 1 + 실패 1 = 2
     expect(failedCalls).toBe(2);
+  });
+
+  describe('[A3a] 요청 하나의 실패는 그 요청에만(공유 원격 연결을 닫지 않음, 2026-12-10 A3a 리뷰 1라운드 Codex high·Claude M1·M2·Gemini medium)', () => {
+    const methodsOf = () => remote.requests.map((request) => (request.body as { method?: string }).method);
+    const initializeCount = () => methodsOf().filter((method) => method === 'initialize').length;
+
+    // Codex 재현: agent_chat 을 기다리는 중 resources/list 가 429 → 옛 코드는 공유 연결을 닫아 agent_chat 이 '연결할 수 없습니다'로 끝났다
+    it.each([
+      [429, { message: 'Too many requests' }],
+      [403, { error: 'insufficient_scope', error_description: 'required scope: campaign:read' }],
+      [502, { message: 'Bad Gateway' }],
+    ])('resources/list 가 HTTP %i 여도 먼저 시작한 tools/call 은 원격 결과를 그대로 받고, 연결도 그대로 쓴다', async (status, body) => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.toolDelayMs = 400;
+      const pendingCall = client.callTool({ name: 'agent_chat', arguments: { message: '휴강 안내' } });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      remote.methodFailures['resources/list'] = { status, body };
+      const listError = await client.listResources().catch((error: unknown) => error);
+      expect(listError).toMatchObject({ code: ErrorCode.InternalError, message: expect.stringContaining(`HTTP ${status}`) });
+      const result = await pendingCall;
+      expect(result.isError).toBeFalsy();
+      expect(result).toEqual(agentChatResult({ message: '휴강 안내' }));
+      // 같은 연결로 계속 쓴다(다시 initialize 하지 않음)
+      delete remote.methodFailures['resources/list'];
+      remote.toolDelayMs = 0;
+      expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
+      expect(initializeCount()).toBe(1);
+    });
+
+    // Claude M2: 3.1MB 위젯 resources/read 가 도중에 끊겨도 같이 떠 있던 agent_action(카드 버튼)은 끝까지 받는다.
+    // 끊긴 연결은 은퇴해 다음 요청은 새로 연결하고, 떠 있던 요청이 끝나도 새 연결은 닫지 않는다(Gemini medium ①)
+    it('3.1MB resources/read 가 도중에 끊겨도 같이 떠 있던 agent_action 은 원격 결과를 받고, 다음 요청은 새 연결로 정상', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.toolDelayMs = 400;
+      const pendingAction = client.callTool({ name: 'agent_action', arguments: { op: 'confirm' } });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      remote.methodFailures['resources/read'] = { cut: true };
+      await expect(client.readResource({ uri: WIDGET_URI })).rejects.toMatchObject({ code: ErrorCode.InternalError });
+      delete remote.methodFailures['resources/read'];
+      remote.toolDelayMs = 0;
+      // 떠 있는 agent_action 이 끝나기 전에 다음 요청(새 연결)
+      expect((await client.listResources()).resources).toEqual([WIDGET_RESOURCE]);
+      const action = await pendingAction;
+      expect(action.isError).toBeFalsy();
+      expect(action).toEqual(agentActionResult());
+      // 옛 연결이 닫혀도 새 연결은 그대로(다시 initialize 하지 않음)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect((await client.readResource({ uri: WIDGET_URI })).contents[0]).toMatchObject({ uri: WIDGET_URI, text: WIDGET_HTML });
+      expect(initializeCount()).toBe(2);
+    });
+
+    // Gemini medium: tools/list 200 을 기다리는 사이 resources/list 가 먼저 401 → 그때는 툴 목록을 준 적이 없어 알림도 없다.
+    // 이어서 tools/list 가 원격 24개를 그대로 돌려주면 안내 모드로 안 바뀐다 → 원격 목록 대신 get_started
+    it('tools/list 를 기다리는 사이 다른 요청이 401 이면 그 tools/list 는 원격 목록 대신 안내 모드(get_started)', async () => {
+      const client = await open(remote.url);
+      let changed = 0;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      remote.toolsListDelayMs = 400;
+      const pendingTools = client.listTools();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      remote.forceStatus = 401;
+      remote.forceBody = { error: 'invalid_token', jober: { reason: 'API_KEY_INVALID' } };
+      expect((await client.listResources()).resources).toEqual([]);
+      expect((await pendingTools).tools.map((tool) => tool.name)).toEqual(['get_started']);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(changed).toBe(0);
+    });
+
+    it('보낸 tools/call 의 응답이 도중에 끊기면 "연결할 수 없습니다"가 아니라 실행됐을 수 있으니 확인하라고 안내한다(자동 재시도 없음)', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.methodFailures['tools/call'] = { cut: true };
+      const result = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('submit_send 결과를 받지 못했어요');
+      expect(firstText(result)).toContain('바로 다시 보내지 말고');
+      expect(firstText(result)).toContain('get_campaign');
+      expect(firstText(result)).not.toContain('연결할 수 없습니다');
+      expect(methodsOf().filter((method) => method === 'tools/call')).toHaveLength(1);
+    });
+
+    // Claude L8(c): 툴 목록을 받기 전에 tools/call 이 401 이면 목록 변경 알림을 보내지 않는다(받을 목록이 아직 없다)
+    it('툴 목록을 받기 전 tools/call 이 401 이면 거절 사유만 주고 tools/list_changed 는 보내지 않는다', async () => {
+      const wrongKey = `jbr_live_${'W'.repeat(32)}`;
+      const client = await open(remote.url, wrongKey, { guide: { timeoutMs: 500 } });
+      let changed = 0;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        changed += 1;
+      });
+      const result = await client.callTool({ name: 'list_campaigns', arguments: {} });
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('안내 전용 모드');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(changed).toBe(0);
+      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
+    });
+
+    it('4xx(429) 로 거절된 tools/call 은 실행 전 거절이라 확인 안내 없이 원인만 알린다', async () => {
+      const client = await open(remote.url);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+      remote.methodFailures['tools/call'] = { status: 429 };
+      const result = await client.callTool({ name: 'submit_send', arguments: { idempotencyKey: 'k-1' } });
+      expect(result.isError).toBe(true);
+      expect(firstText(result)).toContain('HTTP 429');
+      expect(firstText(result)).not.toContain('실행됐을 수 있으니');
+    });
   });
 });
 

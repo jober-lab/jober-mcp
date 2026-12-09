@@ -229,7 +229,18 @@ export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
 export interface RecordedRequest {
   authorization: string | undefined;
   userAgent: string | undefined;
+  /** 위젯 수동 끄기 헤더(X-Jober-Widget) */
+  widgetHeader: string | undefined;
   body: unknown;
+}
+
+/** JSON-RPC 메서드 하나만 실패시키기(A3a 리뷰 1라운드: 요청 하나의 실패가 같이 떠 있는 요청을 끊지 않는지) */
+export interface MethodFailure {
+  /** 이 HTTP 상태로 응답(401·403·429·5xx 등) */
+  status?: number;
+  body?: unknown;
+  /** true 면 200 응답 본문을 보내다가 연결을 끊는다(3.1MB resources/read 도중 끊김 재현) */
+  cut?: boolean;
 }
 
 export interface GuideResponse {
@@ -266,6 +277,10 @@ export interface MockRemote {
   widgetUnavailable: boolean;
   /** resources/list 응답 지연(ms). 다른 요청이 키 거절로 공유 연결을 닫는 동안 이 요청이 떠 있는 경우 재현(A3) */
   resourcesDelayMs: number;
+  /** tools/list 응답 지연(ms). tools/list 가 떠 있는 사이 다른 요청이 키 거절을 받는 경합 재현(A3a) */
+  toolsListDelayMs: number;
+  /** 메서드별 실패(키 = JSON-RPC method). forceStatus 보다 뒤에 본다 */
+  methodFailures: Record<string, MethodFailure>;
   close(): Promise<void>;
 }
 
@@ -275,12 +290,14 @@ function buildServer(mock: {
   withoutResources: boolean;
   widgetUnavailable: boolean;
   resourcesDelayMs: number;
+  toolsListDelayMs: number;
 }): Server {
   const server = new Server(
     { name: 'mock-jober-remote', version: '0.0.0' },
     { capabilities: mock.withoutResources ? { tools: {} } : { tools: {}, resources: {} } },
   );
-  server.setRequestHandler(ListToolsRequestSchema, (request) => {
+  server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+    if (mock.toolsListDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mock.toolsListDelayMs));
     const start = request.params?.cursor === 'page2' ? PAGE_SIZE : 0;
     const tools = CONTRACT_TOOLS.slice(start, start + PAGE_SIZE).map((name) => {
       const extras = TOOL_EXTRAS[name] || {};
@@ -289,8 +306,8 @@ function buildServer(mock: {
         description: `mock ${name}`,
         inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
         ...extras,
-        // 위젯 검사 실패 인스턴스: 가시성만(위젯 이전 값)
-        ...(mock.widgetUnavailable && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
+        // 위젯 검사 실패 인스턴스·위젯 이전 서버: 가시성만(resourceUri 없음, A3a 리뷰 1라운드 Codex medium: 위젯 이전 서버 툴 목록에도 주소가 없다)
+        ...((mock.widgetUnavailable || mock.withoutResources) && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
       };
     });
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
@@ -368,6 +385,8 @@ export async function startMockRemote(): Promise<MockRemote> {
     withoutResources: false,
     widgetUnavailable: false,
     resourcesDelayMs: 0,
+    toolsListDelayMs: 0,
+    methodFailures: {} as Record<string, MethodFailure>,
   };
 
   const httpServer = http.createServer((req, res) => {
@@ -392,9 +411,28 @@ export async function startMockRemote(): Promise<MockRemote> {
         return;
       }
       const body = await readBody(req);
-      requests.push({ authorization: req.headers.authorization, userAgent: req.headers['user-agent'], body });
+      const widgetHeader = req.headers['x-jober-widget'];
+      requests.push({
+        authorization: req.headers.authorization,
+        userAgent: req.headers['user-agent'],
+        widgetHeader: typeof widgetHeader === 'string' ? widgetHeader : undefined,
+        body,
+      });
       if (mock.forceStatus) {
         res.writeHead(mock.forceStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify(mock.forceBody ?? { message: 'mock failure' }));
+        return;
+      }
+      const method = (body as { method?: unknown } | null)?.method;
+      const failure = typeof method === 'string' ? mock.methodFailures[method] : undefined;
+      if (failure?.cut) {
+        // 큰 본문을 보내다 끊긴 응답(Content-Length 보다 적게 보내고 소켓을 닫는다)
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(3_200_000) });
+        res.write(`{"jsonrpc":"2.0","id":${JSON.stringify((body as { id?: unknown }).id ?? null)},"result":{"contents":[{"text":"`);
+        setTimeout(() => res.destroy(), 20);
+        return;
+      }
+      if (failure?.status) {
+        res.writeHead(failure.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(failure.body ?? { message: 'mock method failure' }));
         return;
       }
       if (req.headers.authorization !== `Bearer ${VALID_KEY}`) {
