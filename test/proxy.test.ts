@@ -655,10 +655,10 @@ describe('배포 메타데이터', () => {
     expect(readme).toContain('https://github.com/jober-lab/jober-mcp/releases/latest/download/jober-mcp.mcpb');
   });
 
-  it('버전(0.7.0)·io.jober 이름공간·검색 키워드(알림톡)·가입 링크(client=registry)를 싣는다', () => {
+  it('버전(0.8.0)·io.jober 이름공간·검색 키워드(알림톡)·가입 링크(client=registry)를 싣는다', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     const server = JSON.parse(readFileSync(new URL('../server.json', import.meta.url), 'utf8'));
-    expect(pkg.version).toBe('0.7.0');
+    expect(pkg.version).toBe('0.8.0');
     expect(server.name).toBe('io.jober/jober-mcp');
     // 0.6.1: description 은 검색 키워드 자리로 쓰고, 가입 링크는 JOBER_API_KEY 설명에만 둔다
     expect(server.description).toContain('KakaoTalk AlimTalk');
