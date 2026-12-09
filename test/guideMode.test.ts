@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkApiKey, ConfigError, loadConfig, loadStartupConfig, resolveGettingStartedUrl, SIGNUP_URL } from '../src/config.js';
 import { createGuideServer, fetchGettingStarted, isFixedSignupUrl, isGettingStarted, loadFallbackGuide } from '../src/guideMode.js';
@@ -303,6 +304,29 @@ describe('안내 전용 모드(단위)', () => {
       expect(result.structuredContent).toMatchObject({ guideSource: 'remote', keyStatus: 'COMPANY_KEY' });
       const other = await client.callTool({ name: 'submit_send', arguments: {} });
       expect(other.isError).toBe(true);
+      expect(remote.requests).toHaveLength(0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('createGuideServer: resources 를 선언하고 목록은 비고 읽기는 InvalidParams(연결 때 resources/list 를 부르는 호스트가 Method not found 로 깨지지 않게, A2 리뷰 1라운드)', async () => {
+    const startup = loadStartupConfig({ JOBER_API_BASE: remote.url });
+    if (startup.mode !== 'guide') throw new Error('guide mode expected');
+    const server = createGuideServer(startup.config, '0.0.0-test');
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client({ name: 'apps-host', version: '0.0.0' });
+    await client.connect(clientTransport);
+    try {
+      expect(client.getServerCapabilities()?.resources).toEqual({});
+      expect((await client.listResources()).resources).toEqual([]);
+      expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+      await expect(client.readResource({ uri: 'ui://jober/agent-card.v3cace021' })).rejects.toMatchObject({
+        code: ErrorCode.InvalidParams,
+        message: expect.stringContaining('안내 전용 모드'),
+      });
+      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
       expect(remote.requests).toHaveLength(0);
     } finally {
       await client.close();

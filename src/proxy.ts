@@ -26,7 +26,15 @@ import {
   type KeyProblem,
   type ProxyConfig,
 } from './config.js';
-import { GUIDE_TOOL, GUIDE_TOOL_NAME, getStartedResult, guideOnlyToolError, type FetchGuideOptions } from './guideMode.js';
+import {
+  GUIDE_TOOL,
+  GUIDE_TOOL_NAME,
+  getStartedResult,
+  guideModeResourceError,
+  guideOnlyToolError,
+  resourceUnavailable,
+  type FetchGuideOptions,
+} from './guideMode.js';
 
 export const SERVER_NAME = 'jober-mcp';
 /** 원격 SERVER_INFO.title(jober-api routes/mcp/server.js)과 같은 표시 이름. test/fixtures/remote-server-info.json 과 비교한다. */
@@ -58,6 +66,19 @@ export const INSTRUCTIONS = [
  * 2026-12-07 MCP 웹 parity 1단계(.omc/reports/mcp-web-parity-plan-1207.md 3-4 지연).
  */
 export const REMOTE_TOOL_CALL_TIMEOUT_MS = 120_000;
+
+/** MCP Apps 확장 식별자(스펙 2026-01-26: 클라이언트는 initialize capabilities.extensions 에 이 키로 지원 mimeTypes 를 알린다) */
+export const UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
+
+/**
+ * 원격 initialize 에 넘길 클라이언트 능력: 이 프록시가 실제로 중계하는 것(MCP Apps 위젯 = resources 읽기)만.
+ * 호스트가 MCP Apps 를 선언했으면 `{extensions: {'io.modelcontextprotocol/ui': …}}`, 아니면 빈 능력(2026-12-09 A2 리뷰 1라운드)
+ */
+export function remoteCapabilitiesOf(hostCapabilities: Record<string, unknown> | undefined): Record<string, unknown> {
+  const extensions = hostCapabilities?.extensions;
+  const ui = isRecord(extensions) ? extensions[UI_EXTENSION_ID] : undefined;
+  return isRecord(ui) ? { extensions: { [UI_EXTENSION_ID]: ui } } : {};
+}
 
 /** 원격 tools/call 이 시간 안에 오지 않았을 때(SDK RequestTimeout). 원격에서 끝났을 수 있으니 자동 재시도하지 않고 확인을 안내한다. */
 export function describeToolCallTimeout(toolName: string, timeoutMs: number): string {
@@ -239,9 +260,12 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
   const toolCallTimeoutMs = proxyOptions.toolCallTimeoutMs ?? REMOTE_TOOL_CALL_TIMEOUT_MS;
 
   const connectRemote = async (): Promise<Client> => {
-    // 2026-12-08 MCP 웹 parity 4단계(MCP Apps 위젯): 로컬 호스트(Claude Desktop 등)가 initialize 에 선언한 능력(extensions
-    // 'io.modelcontextprotocol/ui' 등)을 원격 initialize 에 그대로 전달한다. 원격 연결은 로컬 initialize 뒤 첫 요청 때 맺으므로 그때 읽을 수 있다.
-    const client = new Client({ name: SERVER_NAME, version }, { capabilities: server.getClientCapabilities() ?? {} });
+    // 2026-12-08 MCP 웹 parity 4단계(MCP Apps 위젯): 로컬 호스트(Claude Desktop 등)가 initialize 에 선언한 MCP Apps 능력(extensions
+    // 'io.modelcontextprotocol/ui')만 원격 initialize 에 전달한다. 원격 연결은 로컬 initialize 뒤 첫 요청 때 맺으므로 그때 읽을 수 있다.
+    // 2026-12-09 A2 리뷰 1라운드: roots·sampling·elicitation 등 다른 능력은 넘기지 않는다(이 프록시는 원격 → 호스트 요청을 중계하지 않아
+    // 원격이 그 능력을 믿고 요청하면 실패한다). 원격 jober-api /mcp 는 stateless 라 initialize 능력을 이후 요청에서 쓰지 않고, 구버전 패키지 구분은
+    // User-Agent(jober-mcp/<버전>, 0.9.0 미만이면 위젯을 광고하지 않음, jober-api routes/mcp/widget/agentCard.js widgetEnabledFor)로 한다.
+    const client = new Client({ name: SERVER_NAME, version }, { capabilities: remoteCapabilitiesOf(server.getClientCapabilities()) });
     const transport = new StreamableHTTPClientTransport(config.endpoint, {
       requestInit: {
         headers: {
@@ -318,8 +342,10 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
 
   /**
    * 원격 resources/* 를 그대로 넘기는 공통 처리. 안내 모드(키 거절)에서는 빈 목록·리소스 없음.
-   * 원격이 resources 능력을 선언하지 않았으면(위젯 이전 서버) 목록은 비우고 읽기는 InvalidParams: 호스트(basic-host 등)가 연결 때 부르는
+   * 원격이 resources 능력을 선언하지 않았으면(위젯 이전 서버·구버전 연결) 목록은 비우고 읽기는 InvalidParams: 호스트(basic-host 등)가 연결 때 부르는
    * resources/list 가 Method not found 로 연결 전체를 깨지 않게(2026-12-09 4단계 A2).
+   * 키가 거절(401)되면 그 요청부터 안내 모드와 같게: 목록은 빈 목록, 읽기는 InvalidParams(A2 리뷰 1라운드. tools/list 보다 resources/list 를
+   * 먼저·같이 부르는 호스트도 첫 응답이 오류가 아니라 안내 모드로 이어지게)
    */
   const forwardResources = async <T>(
     method: 'resources/list' | 'resources/read' | 'resources/templates/list',
@@ -337,7 +363,7 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
       await closeRemote();
       if (isUnauthorized(error)) {
         reject(error, true);
-        throw new McpError(ErrorCode.InvalidRequest, rejection?.detail ?? describeKeyProblem('REJECTED'));
+        return empty();
       }
       throw new McpError(ErrorCode.InternalError, describeRemoteError(error, config.endpoint, config.apiKey, mcpb));
     }
@@ -353,10 +379,10 @@ export function createProxyServer(config: ProxyConfig, version: string, proxyOpt
     return forwardResources('resources/templates/list', request.params, ListResourceTemplatesResultSchema, extra.signal, () => ({ resourceTemplates: [] }));
   });
   server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
-    const unavailable = (reason: string) => new McpError(ErrorCode.InvalidParams, `리소스를 읽을 수 없어요(${reason}): ${request.params.uri}`);
-    if (rejection) throw unavailable('안내 전용 모드');
+    if (rejection) throw guideModeResourceError(request.params.uri);
     return forwardResources('resources/read', request.params, ReadResourceResultSchema, extra.signal, () => {
-      throw unavailable('원격 서버에 리소스가 없음');
+      // 이 읽기에서 키가 거절됐으면 안내 모드 문구, 아니면 원격에 리소스가 없음
+      throw rejection ? guideModeResourceError(request.params.uri) : resourceUnavailable(request.params.uri, '원격 서버에 리소스가 없음');
     });
   });
 

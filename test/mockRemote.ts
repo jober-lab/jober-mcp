@@ -84,12 +84,13 @@ export const AGENT_CHAT_DATA = {
   previewUrl: 'https://api.jober.io/ai-agent/v2/public/preview/test',
   previewAttached: true,
 };
-// MCP Apps 위젯(2026-12-09 웹 parity 4단계 A2): 서버는 agent_chat·agent_action 툴 _meta.ui 에 위젯 리소스 주소(resourceUri)와 가시성을 싣는다
-// (jober-api routes/mcp/widget/agentCard.js toolUiMeta, 주소 = ui://jober/agent-card.v<html sha256 앞 8자>)
+// MCP Apps 위젯(2026-12-09 웹 parity 4단계 A2): 서버는 위젯을 광고하는 연결(이 패키지 0.9.0 이상·직접 연결)이면 agent_chat·agent_action 툴 _meta.ui 에
+// 위젯 리소스 주소(resourceUri)와 가시성을 싣는다(jober-api routes/mcp/widget/agentCard.js toolMetaFor, 주소 = ui://jober/agent-card.v<html sha256 앞 8자>).
+// 이 모의 서버는 0.9.0 이상 연결의 응답을 흉내 낸다(구버전 User-Agent 구분은 jober-api 테스트가 본다)
 export const WIDGET_URI = 'ui://jober/agent-card.v3cace021';
 // 원격 MCP Apps 위젯 리소스(jober-api routes/mcp/widget/agentCard.js, 2026-12-09 웹 parity 4단계 A2) 모양: ui:// 주소에 html sha256 앞 8자, mimeType 은
 // 스펙 2026-01-26 의 'text/html;profile=mcp-app', _meta.ui 에 csp(connectDomains 비움: 모든 데이터는 tools/call, resourceDomains = 글꼴·알림톡 그림·채널 프로필)·
-// prefersBorder(위젯이 카드 테두리를 직접 그린다)·domain(ChatGPT). 서버 값을 바꾸면 여기도 같이 바꾼다
+// prefersBorder(위젯이 카드 테두리를 직접 그린다). domain 은 없다(A2 리뷰 1라운드: 호스트별 샌드박스 출처 형식이라 싣지 않음). 서버 값을 바꾸면 여기도 같이 바꾼다
 export const WIDGET_RESOURCE = {
   uri: WIDGET_URI,
   name: 'jober-agent-card',
@@ -100,7 +101,6 @@ export const WIDGET_RESOURCE = {
     ui: {
       csp: { connectDomains: [], resourceDomains: ['https://jober.io', 'https://mud-kage.kakao.com', 'https://k.kakaocdn.net'] },
       prefersBorder: false,
-      domain: 'https://jober.io',
     },
   },
 };

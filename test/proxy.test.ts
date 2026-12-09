@@ -9,7 +9,7 @@ import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelco
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkApiKey, ConfigError, KEY_ISSUE_URL, loadConfig, loadStartupConfig, resolveEndpoint } from '../src/config.js';
 import { createGuideServer } from '../src/guideMode.js';
-import { createProxyServer, REMOTE_TOOL_CALL_TIMEOUT_MS, type ProxyOptions, type ProxyServer } from '../src/proxy.js';
+import { createProxyServer, remoteCapabilitiesOf, REMOTE_TOOL_CALL_TIMEOUT_MS, type ProxyOptions, type ProxyServer } from '../src/proxy.js';
 import {
   AGENT_ACTION_DATA,
   AGENT_ACTION_META,
@@ -402,17 +402,35 @@ describe('원격 jober MCP 프록시', () => {
     await expect(client.readResource({ uri: 'ui://jober/none' })).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
   });
 
-  it('로컬 호스트가 initialize 에 선언한 능력(extensions io.modelcontextprotocol/ui)을 원격 initialize 에 그대로 전달한다(원격이 위젯 지원 호스트인지 알 수 있게)', async () => {
+  /** 호스트 능력을 정해 프록시에 붙이고, 원격 initialize 에 넘어간 클라이언트 능력을 돌려준다 */
+  const remoteInitCapabilitiesFor = async (capabilities: Record<string, unknown>) => {
     const proxy = createProxyServer(loadConfig({ JOBER_API_BASE: remote.url, JOBER_API_KEY: VALID_KEY }), VERSION);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await proxy.server.connect(serverTransport);
-    const uiCapability = { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } };
-    const client = new Client({ name: 'apps-host', version: '0.0.0' }, { capabilities: { extensions: uiCapability } as Record<string, unknown> });
+    const client = new Client({ name: 'apps-host', version: '0.0.0' }, { capabilities });
     await client.connect(clientTransport);
     opened.push({ client, proxy });
     await client.listResources();
-    const init = remote.requests.map((request) => request.body as { method?: string; params?: { capabilities?: Record<string, unknown> } }).find((body) => body.method === 'initialize');
-    expect(init?.params?.capabilities?.extensions).toEqual(uiCapability);
+    const init = remote.requests
+      .map((request) => request.body as { method?: string; params?: { capabilities?: Record<string, unknown> } })
+      .filter((body) => body.method === 'initialize')
+      .pop();
+    return init?.params?.capabilities;
+  };
+
+  it('로컬 호스트가 선언한 MCP Apps 능력(extensions io.modelcontextprotocol/ui)만 원격 initialize 에 넘기고, 중계하지 않는 roots·sampling·elicitation 은 넘기지 않는다', async () => {
+    const uiCapability = { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } };
+    const capabilities = await remoteInitCapabilitiesFor({
+      extensions: { ...uiCapability, 'com.example/other': { on: true } },
+      roots: { listChanged: true },
+      sampling: {},
+      elicitation: {},
+    });
+    expect(capabilities).toEqual({ extensions: uiCapability });
+    // MCP Apps 를 선언하지 않은 호스트(Claude Code 등)는 빈 능력
+    expect(await remoteInitCapabilitiesFor({ roots: { listChanged: true }, sampling: {} })).toEqual({});
+    expect(remoteCapabilitiesOf(undefined)).toEqual({});
+    expect(remoteCapabilitiesOf({ extensions: { 'io.modelcontextprotocol/ui': 'yes' } })).toEqual({});
   });
 
   it('원격이 resources 능력을 선언하지 않으면(위젯 이전 서버) 목록은 비고 읽기는 InvalidParams 다(호스트 연결이 Method not found 로 깨지지 않게)', async () => {
@@ -427,6 +445,26 @@ describe('원격 jober MCP 프록시', () => {
     expect(methods.filter((method) => method?.startsWith('resources/'))).toEqual([]);
     // 툴은 그대로 쓴다
     expect((await client.listTools()).tools.length).toBeGreaterThan(1);
+  });
+
+  it('키가 거절되면 resources/list 를 먼저 불러도 첫 응답부터 빈 목록이고 이어서 안내 모드(get_started), 읽기는 InvalidParams(안내 전용 모드)', async () => {
+    const wrongKey = `jbr_live_${'W'.repeat(32)}`;
+    const client = await open(remote.url, wrongKey, { guide: { timeoutMs: 500 } });
+    expect((await client.listResources()).resources).toEqual([]);
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
+    await expect(client.readResource({ uri: WIDGET_RESOURCE.uri })).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining('안내 전용 모드') });
+  });
+
+  it('키가 거절되면 resources/list·templates/list·tools/list 를 같이 불러도 모두 성공 응답(안내 모드), 첫 요청이 읽기면 InvalidParams', async () => {
+    const wrongKey = `jbr_live_${'W'.repeat(32)}`;
+    const client = await open(remote.url, wrongKey, { guide: { timeoutMs: 500 } });
+    const [resources, templates, tools] = await Promise.all([client.listResources(), client.listResourceTemplates(), client.listTools()]);
+    expect(resources.resources).toEqual([]);
+    expect(templates.resourceTemplates).toEqual([]);
+    expect(tools.tools.map((tool) => tool.name)).toEqual(['get_started']);
+    const readFirst = await open(remote.url, wrongKey, { guide: { timeoutMs: 500 } });
+    await expect(readFirst.readResource({ uri: WIDGET_RESOURCE.uri })).rejects.toMatchObject({ code: ErrorCode.InvalidParams, message: expect.stringContaining('안내 전용 모드') });
+    expect((await readFirst.listTools()).tools.map((tool) => tool.name)).toEqual(['get_started']);
   });
 
   it('안내 모드(키 거절)에서는 resources/list 가 비어 있고 resources/read 는 오류다', async () => {
@@ -681,6 +719,12 @@ describe('서버 사본 대조 상수(2026-12-08 MCP 웹 parity 3단계 ccg-rev 
 });
 
 describe('배포 메타데이터', () => {
+  it('패키지 버전이 원격이 위젯을 광고하는 최소 버전(jober-api agentCard PROXY_MIN_WIDGET_VERSION 0.9.0) 이상이다(User-Agent jober-mcp/<버전>, A2 리뷰 1라운드)', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+    const [major, minor] = pkg.version.split('.').map(Number);
+    expect(major > 0 || minor >= 9).toBe(true);
+  });
+
   it('server.json 이름·버전이 package.json(mcpName·version)과 일치한다', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     const server = JSON.parse(readFileSync(new URL('../server.json', import.meta.url), 'utf8'));
