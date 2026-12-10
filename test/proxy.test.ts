@@ -1411,7 +1411,8 @@ describe('bin 엔트리(stdio)', () => {
 describe('서버 사본 대조 상수(2026-12-08 MCP 웹 parity 3단계 ccg-rev R5 #6)', () => {
   // jober-api tests/routes/aiAgent/v2/agentParityContract.specs.js 의 같은 상수와 짝. 서버가 INSTRUCTIONS 나 agent_chat·agent_action outputSchema 칸을 바꾸면
   // 양쪽 상수가 같이 바뀌어야 하고, 한쪽만 고치면 그쪽 테스트가 먼저 깨진다(한쪽만 고쳐도 둘 다 통과하던 사각지대 제거).
-  const INSTRUCTIONS_SHA256 = '164e252866f7287ac40b991246fc0fe0c5166023b90a48531a7dddd541af9ffa';
+  // 2026-12-10 서버 연동 절 추가(jober-api routes/mcp/server.js 와 같은 값)
+  const INSTRUCTIONS_SHA256 = '9bd096d9a4017dbeba60d0324b7b192b5742dfbf50cef52a5ad2b3539916e435';
   const ACTION_CONTRACT_SHA256 = '69ef0853fbff86f3e9343bd58a9d85e39827f9732fea0c078988a0c7dc1a8c3d';
   const sorted = (list: string[]) => [...list].sort();
   const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
