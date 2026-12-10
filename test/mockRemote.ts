@@ -2,7 +2,15 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 
 // 서버 키 모양과 같게 jbr_live_ + base62 32자(로컬 형식 검사 통과)
 export const VALID_KEY = 'jbr_live_TESTKEY0000000000000000000000000';
@@ -36,6 +44,9 @@ export const CONTRACT_TOOLS = [
   'prepare_reminder',
   'list_campaigns',
 ];
+
+// 원격이 annotations.readOnlyHint true 로 알리는 조회 툴(jober-api routes/mcp/tools.js, A3a 리뷰 2라운드: 결과를 못 받으면 다시 시도 안내)
+export const READ_ONLY_TOOLS = ['get_send_readiness', 'list_templates', 'list_surveys', 'get_job', 'preview_recipients', 'get_campaign_results', 'list_campaigns'];
 
 // tools/list 한 페이지 크기(24개를 두 페이지로: 커서 통과를 그대로 검증한다)
 export const PAGE_SIZE = 12;
@@ -76,6 +87,39 @@ export const AGENT_CHAT_DATA = {
   previewUrl: 'https://api.jober.io/ai-agent/v2/public/preview/test',
   previewAttached: true,
 };
+// MCP Apps 위젯(2026-12-09 웹 parity 4단계 A2): 서버는 위젯을 광고하는 연결(이 패키지 0.9.0 이상·직접 연결)이면 agent_chat·agent_action 툴 _meta.ui 에
+// 위젯 리소스 주소(resourceUri)와 가시성을 싣는다(jober-api routes/mcp/widget/agentCard.js toolMetaFor, 주소 = ui://jober/agent-card.v<html sha256 앞 8자>).
+// 이 모의 서버는 0.9.0 이상 연결의 응답을 흉내 낸다(구버전 User-Agent 구분은 jober-api 테스트가 본다)
+export const WIDGET_URI = 'ui://jober/agent-card.v3cace021';
+// 원격 MCP Apps 위젯 리소스(jober-api routes/mcp/widget/agentCard.js, 2026-12-09 웹 parity 4단계 A2) 모양: ui:// 주소에 html sha256 앞 8자, mimeType 은
+// 스펙 2026-01-26 의 'text/html;profile=mcp-app', _meta.ui 에 csp(connectDomains 비움: 모든 데이터는 tools/call, resourceDomains = 글꼴·알림톡 그림·채널 프로필)·
+// prefersBorder(위젯이 카드 테두리를 직접 그린다). domain 은 없다(A2 리뷰 1라운드: 호스트별 샌드박스 출처 형식이라 싣지 않음). 서버 값을 바꾸면 여기도 같이 바꾼다
+export const WIDGET_RESOURCE = {
+  uri: WIDGET_URI,
+  name: 'jober-agent-card',
+  title: '자버 AI 에이전트 카드',
+  description: 'agent_chat·agent_action 결과(_meta jober/turn·jober/action)를 자버 웹과 같은 카드·버튼·알림톡 미리보기로 그리는 MCP Apps 위젯(한 파일 HTML)',
+  mimeType: 'text/html;profile=mcp-app',
+  _meta: {
+    ui: {
+      csp: { connectDomains: [], resourceDomains: ['https://jober.io', 'https://mud-kage.kakao.com', 'https://k.kakaocdn.net'] },
+      prefersBorder: false,
+    },
+  },
+};
+export const WIDGET_HTML = '<!doctype html><html><body><div id="root">mock widget</div></body></html>';
+// 옛 빌드 주소 템플릿(jober-api agentCard.js registerWidgetResource, A2 리뷰 1라운드 A2-2): templates/list 에만 싣고, 16진수 8자 주소로 읽으면 지금 위젯을 그 주소로 돌려준다
+export const WIDGET_TEMPLATE = {
+  name: 'jober-agent-card-builds',
+  uriTemplate: 'ui://jober/agent-card.v{hash}',
+  title: WIDGET_RESOURCE.title,
+  description: '이전 빌드 주소(배포 중·툴 목록을 캐시한 호스트)로 읽어도 지금 위젯을 돌려준다',
+  mimeType: WIDGET_RESOURCE.mimeType,
+  _meta: WIDGET_RESOURCE._meta,
+};
+export const WIDGET_OLD_URI = 'ui://jober/agent-card.v00000000';
+const WIDGET_BUILD_URI = /^ui:\/\/jober\/agent-card\.v[0-9a-f]{8}$/;
+
 export function agentChatResult(args: Record<string, unknown>) {
   return {
     content: [
@@ -148,7 +192,7 @@ const COMMON_OUTPUT_PROPERTIES = {
   scopeDenied: SCOPE_DENIED_SCHEMA,
 };
 const COMMON_OUTPUT_REQUIRED = ['notice', 'text', 'sessionId', 'campaignUuid', 'choices', 'continueUrl', 'previewUrl', 'previewAttached'];
-const UI_VISIBILITY_META = { ui: { visibility: ['model', 'app'] } };
+const UI_VISIBILITY_META = { ui: { resourceUri: WIDGET_URI, visibility: ['model', 'app'] } };
 export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
   agent_chat: {
     outputSchema: {
@@ -176,6 +220,8 @@ export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
         campaignStatus: NULLABLE_STRING,
         // 예산이 모자라 다음 카드·선택지를 뺀 결과(서버 actionContract agentActionOutput.webStep 과 같게, 3단계 ccg-rev R4 #9a)
         webStep: { type: 'boolean' },
+        // 행동이 시작한 안내 페이지 잡(서버 agentActionOutput.jobUuid, 2026-12-09 4단계 A2 선언)
+        jobUuid: { type: 'string' },
       },
       required: [...COMMON_OUTPUT_REQUIRED, 'op', 'ok', 'nextCardVariants'],
     },
@@ -186,7 +232,26 @@ export const TOOL_EXTRAS: Record<string, Record<string, unknown>> = {
 export interface RecordedRequest {
   authorization: string | undefined;
   userAgent: string | undefined;
+  /** 위젯 수동 끄기 헤더(X-Jober-Widget) */
+  widgetHeader: string | undefined;
   body: unknown;
+}
+
+/** JSON-RPC 메서드 하나만 실패시키기(A3a 리뷰 1라운드: 요청 하나의 실패가 같이 떠 있는 요청을 끊지 않는지) */
+export interface MethodFailure {
+  /** 이 HTTP 상태로 응답(401·403·429·5xx 등) */
+  status?: number;
+  body?: unknown;
+  /** true 면 200 응답 본문을 보내다가 연결을 끊는다(3.1MB resources/read 도중 끊김 재현) */
+  cut?: boolean;
+  /** status 응답을 이만큼 늦게 보낸다(늦게 온 401 재현, A3a 리뷰 2라운드) */
+  delayMs?: number;
+  /** true 면 status 헤더와 본문 일부만 보내고 본문을 끝내지 않는다(오류 본문 멈춤 재현, A3a 리뷰 3라운드 Codex medium) */
+  stallBody?: boolean;
+  /** 지정하면 HTTP 200 JSON-RPC 응답의 result 로 이 값을 그대로 보낸다(형식이 틀린 결과 재현, A3a 리뷰 3라운드 Claude medium) */
+  result?: unknown;
+  /** true 면 HTTP 200 text/html 본문으로 답한다(예상 밖 형식, A3a 리뷰 3라운드 Gemini low) */
+  html?: boolean;
 }
 
 export interface GuideResponse {
@@ -214,21 +279,73 @@ export interface MockRemote {
   guide: GuideResponse | undefined;
   /** 공개 안내 요청 기록 */
   guideRequests: Array<{ url: string; authorization: string | undefined }>;
+  /** true 면 resources 능력·핸들러 없이 뜬다(위젯 이전 원격 서버 재현) */
+  withoutResources: boolean;
+  /**
+   * true 면 위젯 검사에 실패한 jober-api 인스턴스(agentCard.js registerEmptyResources, A2 리뷰 2라운드)를 재현한다:
+   * resources 능력은 있고 목록·템플릿은 비고 읽기는 InvalidParams, 두 툴 _meta 는 가시성만(resourceUri 없음)
+   */
+  widgetUnavailable: boolean;
+  /** resources/list 응답 지연(ms). 다른 요청이 키 거절로 공유 연결을 닫는 동안 이 요청이 떠 있는 경우 재현(A3) */
+  resourcesDelayMs: number;
+  /** tools/list 응답 지연(ms). tools/list 가 떠 있는 사이 다른 요청이 키 거절을 받는 경합 재현(A3a) */
+  toolsListDelayMs: number;
+  /** true 면 tools/list 에만 위젯 주소(resourceUri)가 없다(리소스는 정상. 배포 과도기 옛 인스턴스가 툴 목록을 받는 경우, A3a 리뷰 3라운드) */
+  toolsWithoutWidget: boolean;
+  /** 메서드별 실패(키 = JSON-RPC method). forceStatus 보다 뒤에 본다 */
+  methodFailures: Record<string, MethodFailure>;
+  /** initialize 응답 지연(ms). 새 연결을 맺는 사이 옛 연결에 늦은 401 이 오는 경합 재현(A3a 리뷰 2라운드) */
+  initializeDelayMs: number;
+  /** 응답을 다 보내기 전에 클라이언트가 끊은 요청의 JSON-RPC method(중계기가 실제 HTTP 요청을 취소했는지, A3a 리뷰 2라운드) */
+  abortedMethods: string[];
+  /** stallBody 실패로 오류 헤더·본문 일부를 보내고 멈춘 요청의 JSON-RPC method(테스트가 고정 대기 대신 이 신호 뒤에 취소한다, A3a 리뷰 4라운드 Codex low) */
+  stalledMethods: string[];
   close(): Promise<void>;
 }
 
-function buildServer(mock: { toolDelayMs: number; progressEveryMs: number | undefined }): Server {
-  const server = new Server({ name: 'mock-jober-remote', version: '0.0.0' }, { capabilities: { tools: {} } });
-  server.setRequestHandler(ListToolsRequestSchema, (request) => {
+function buildServer(mock: {
+  toolDelayMs: number;
+  progressEveryMs: number | undefined;
+  withoutResources: boolean;
+  widgetUnavailable: boolean;
+  resourcesDelayMs: number;
+  toolsListDelayMs: number;
+  toolsWithoutWidget: boolean;
+}): Server {
+  const server = new Server(
+    { name: 'mock-jober-remote', version: '0.0.0' },
+    { capabilities: mock.withoutResources ? { tools: {} } : { tools: {}, resources: {} } },
+  );
+  server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+    if (mock.toolsListDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mock.toolsListDelayMs));
     const start = request.params?.cursor === 'page2' ? PAGE_SIZE : 0;
-    const tools = CONTRACT_TOOLS.slice(start, start + PAGE_SIZE).map((name) => ({
-      name,
-      description: `mock ${name}`,
-      inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
-      ...(TOOL_EXTRAS[name] || {}),
-    }));
+    const tools = CONTRACT_TOOLS.slice(start, start + PAGE_SIZE).map((name) => {
+      const extras = TOOL_EXTRAS[name] || {};
+      return {
+        name,
+        description: `mock ${name}`,
+        inputSchema: { type: 'object' as const, properties: { campaignUuid: { type: 'string' } } },
+        ...(READ_ONLY_TOOLS.includes(name) ? { annotations: { readOnlyHint: true } } : {}),
+        ...extras,
+        // 위젯 검사 실패 인스턴스·위젯 이전 서버: 가시성만(resourceUri 없음, A3a 리뷰 1라운드 Codex medium: 위젯 이전 서버 툴 목록에도 주소가 없다)
+        ...((mock.widgetUnavailable || mock.withoutResources || mock.toolsWithoutWidget) && extras._meta ? { _meta: { ui: { visibility: ['model', 'app'] } } } : {}),
+      };
+    });
     return start === 0 ? { tools, nextCursor: 'page2' } : { tools };
   });
+  if (!mock.withoutResources) {
+    const widget = !mock.widgetUnavailable;
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      if (mock.resourcesDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mock.resourcesDelayMs));
+      return { resources: widget ? [WIDGET_RESOURCE] : [] };
+    });
+    server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: widget ? [WIDGET_TEMPLATE] : [] }));
+    server.setRequestHandler(ReadResourceRequestSchema, (request) => {
+      const { uri } = request.params;
+      if (!widget || !WIDGET_BUILD_URI.test(uri)) throw new McpError(ErrorCode.InvalidParams, `Resource ${uri} not found`);
+      return { contents: [{ uri, mimeType: WIDGET_RESOURCE.mimeType, text: WIDGET_HTML, _meta: WIDGET_RESOURCE._meta }] };
+    });
+  }
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args = {} } = request.params;
     if (!CONTRACT_TOOLS.includes(name)) {
@@ -286,7 +403,16 @@ export async function startMockRemote(): Promise<MockRemote> {
     toolDelayMs: 0,
     progressEveryMs: undefined as number | undefined,
     guide: undefined as GuideResponse | undefined,
+    withoutResources: false,
+    widgetUnavailable: false,
+    resourcesDelayMs: 0,
+    toolsListDelayMs: 0,
+    toolsWithoutWidget: false,
+    methodFailures: {} as Record<string, MethodFailure>,
+    initializeDelayMs: 0,
   };
+  const abortedMethods: string[] = [];
+  const stalledMethods: string[] = [];
 
   const httpServer = http.createServer((req, res) => {
     void (async () => {
@@ -310,9 +436,53 @@ export async function startMockRemote(): Promise<MockRemote> {
         return;
       }
       const body = await readBody(req);
-      requests.push({ authorization: req.headers.authorization, userAgent: req.headers['user-agent'], body });
+      const widgetHeader = req.headers['x-jober-widget'];
+      requests.push({
+        authorization: req.headers.authorization,
+        userAgent: req.headers['user-agent'],
+        widgetHeader: typeof widgetHeader === 'string' ? widgetHeader : undefined,
+        body,
+      });
       if (mock.forceStatus) {
         res.writeHead(mock.forceStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify(mock.forceBody ?? { message: 'mock failure' }));
+        return;
+      }
+      const method = (body as { method?: unknown } | null)?.method;
+      if (typeof method === 'string') {
+        res.on('close', () => {
+          if (!res.writableFinished) abortedMethods.push(method);
+        });
+      }
+      if (method === 'initialize' && mock.initializeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, mock.initializeDelayMs));
+      const failure = typeof method === 'string' ? mock.methodFailures[method] : undefined;
+      if (failure?.cut) {
+        // 큰 본문을 보내다 끊긴 응답(Content-Length 보다 적게 보내고 소켓을 닫는다)
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(3_200_000) });
+        res.write(`{"jsonrpc":"2.0","id":${JSON.stringify((body as { id?: unknown }).id ?? null)},"result":{"contents":[{"text":"`);
+        setTimeout(() => res.destroy(), 20);
+        return;
+      }
+      if (failure?.html) {
+        res.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>proxy error page</title>');
+        return;
+      }
+      if (failure?.result !== undefined) {
+        res
+          .writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ jsonrpc: '2.0', id: (body as { id?: unknown }).id ?? null, result: failure.result }));
+        return;
+      }
+      if (failure?.status && failure.stallBody) {
+        // 오류 헤더와 본문 일부만 보내고 끝내지 않는다(클라이언트가 끊을 때까지)
+        res.writeHead(failure.status, { 'Content-Type': 'application/json' });
+        res.write('{"message":"', () => {
+          if (typeof method === 'string') stalledMethods.push(method);
+        });
+        return;
+      }
+      if (failure?.status) {
+        if (failure.delayMs) await new Promise((resolve) => setTimeout(resolve, failure.delayMs));
+        res.writeHead(failure.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(failure.body ?? { message: 'mock method failure' }));
         return;
       }
       if (req.headers.authorization !== `Bearer ${VALID_KEY}`) {
@@ -345,6 +515,8 @@ export async function startMockRemote(): Promise<MockRemote> {
     url: `http://127.0.0.1:${port}`,
     requests,
     guideRequests,
+    abortedMethods,
+    stalledMethods,
     close: () =>
       new Promise<void>((resolve) => {
         httpServer.closeAllConnections();

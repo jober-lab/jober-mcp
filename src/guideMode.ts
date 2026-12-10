@@ -1,6 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 import { describeKeyProblem, isMcpbInstall, MCPB_KEY_HINT, type GuideConfig, type KeyProblem } from './config.js';
 import { SERVER_NAME, SERVER_TITLE } from './proxy.js';
 
@@ -226,15 +234,34 @@ export function guideOnlyToolError(toolName: string, problem: KeyProblem, detail
   };
 }
 
-/** 안내 모드 stdio 서버. get_started 툴 1개만 노출한다. */
+/** 리소스를 읽을 수 없을 때(InvalidParams, 이유·주소만) */
+export function resourceUnavailable(uri: string, reason: string): McpError {
+  return new McpError(ErrorCode.InvalidParams, `리소스를 읽을 수 없어요(${reason}): ${uri}`);
+}
+
+/** 안내 전용 모드(키 없음·형식 오류·거절)의 resources/read */
+export function guideModeResourceError(uri: string): McpError {
+  return resourceUnavailable(uri, '안내 전용 모드');
+}
+
+/**
+ * 안내 모드 stdio 서버. get_started 툴 1개만 노출한다.
+ * resources 도 선언하고 목록은 비우고 읽기는 InvalidParams(2026-12-09 A2 리뷰 1라운드): 연결 때 resources/list 를 부르는 호스트(MCP Apps basic-host 등)가
+ * 키 없이 시작한 안내 모드에서 Method not found 로 연결 전체를 실패하지 않게(키 거절로 바뀐 프록시 안내 모드와 같은 응답).
+ */
 export function createGuideServer(config: GuideConfig, version: string, options: FetchGuideOptions & { mcpb?: boolean } = {}): Server {
   const mcpb = options.mcpb ?? isMcpbInstall();
   const server = new Server(
     { name: SERVER_NAME, title: SERVER_TITLE, version },
-    { capabilities: { tools: {} }, instructions: guideInstructions(config.keyProblem, mcpb) },
+    { capabilities: { tools: {}, resources: {} }, instructions: guideInstructions(config.keyProblem, mcpb) },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [GUIDE_TOOL] }));
+  server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources: [] }));
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    throw guideModeResourceError(request.params.uri);
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (request.params.name !== GUIDE_TOOL_NAME) return guideOnlyToolError(request.params.name, config.keyProblem, undefined, mcpb);
