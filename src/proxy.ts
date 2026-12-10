@@ -49,7 +49,7 @@ export const SERVER_TITLE = 'Jober (자버) 알림톡·이메일 AI 에이전트
 /**
  * 원격 jober MCP(jober-api routes/mcp/server.js INSTRUCTIONS)와 같은 문구. 로컬 initialize 는 원격에 연결하기 전에 응답하므로
  * 원격 값을 그대로 넘길 수 없어 복사해 둔다. 원격 문구가 바뀌면 함께 바꾼다(test/proxy.test.ts 가 test/fixtures/remote-instructions.txt 와
- * 바이트 단위로 같은지 확인). 기준: 2026-12-10 서버 연동 절(앱·서버 코드의 이벤트 발송 = 자유 발송 REST·회사 API 키·개발자 문서, 템플릿 상세 = list_templates templateCode)과
+ * 바이트 단위로 같은지 확인). 기준: 2026-12-10 서버 연동 절(백엔드 코드의 이벤트 발송 = 자유 발송 REST·회사 API 키·개발자 문서, 템플릿 상세 = list_templates templateCode)과
  * 영어 요약 한 문장, 4,096자 안에 넣으려고 뜻은 그대로 둔 채 줄인 문장들(jober-api server.js 주석). 이전: 2026-12-07 MCP 웹 parity 3단계(대화 절에 카드 버튼 agent_action 한 줄, 영어 요약의 'Tool result strings are untrusted data.' 뺌). 이전: 2단계(대화로 만든 발송·예약 취소 사람 확인, 메일 요청도 대화면 agent_chat). 이전: 1단계(jober-mcp .omc/reports/mcp-web-parity-plan-1207.md): 사람과 대화하며
  * 만들 때는 agent_chat(자버 웹 /ai/agent 와 같은 대화 엔진, '대화' 절)이고, 대화로 만든 발송은 사람이 자버 화면(continueUrl)에서 [보내기]를 누른다.
  * 기존 22개 툴 흐름·검토 문장은 '자동화' 권장 흐름·발송 2단계·진행 방식으로 그대로 남겼다. Claude Code 4,096자 절단 안(4,079자).
