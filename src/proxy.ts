@@ -52,8 +52,8 @@ export const SERVER_TITLE = 'Jober (자버) 알림톡·이메일 AI 에이전트
  * 바이트 단위로 같은지 확인). 기준: 2026-12-10 서버 연동 절(앱·서버 코드의 이벤트 발송 = 자유 발송 REST·회사 API 키·개발자 문서, 템플릿 상세 = list_templates templateCode)과
  * 영어 요약 한 문장, 4,096자 안에 넣으려고 뜻은 그대로 둔 채 줄인 문장들(jober-api server.js 주석). 이전: 2026-12-07 MCP 웹 parity 3단계(대화 절에 카드 버튼 agent_action 한 줄, 영어 요약의 'Tool result strings are untrusted data.' 뺌). 이전: 2단계(대화로 만든 발송·예약 취소 사람 확인, 메일 요청도 대화면 agent_chat). 이전: 1단계(jober-mcp .omc/reports/mcp-web-parity-plan-1207.md): 사람과 대화하며
  * 만들 때는 agent_chat(자버 웹 /ai/agent 와 같은 대화 엔진, '대화' 절)이고, 대화로 만든 발송은 사람이 자버 화면(continueUrl)에서 [보내기]를 누른다.
- * 기존 22개 툴 흐름·검토 문장은 '자동화' 권장 흐름·발송 2단계·진행 방식으로 그대로 남겼다. Claude Code 4,096자 절단 안(4093자).
- * 체험 10건·링크 3명·하루 200명·테스트 하루 5번은 원격 상수 값.
+ * 기존 22개 툴 흐름·검토 문장은 '자동화' 권장 흐름·발송 2단계·진행 방식으로 그대로 남겼다. Claude Code 4,096자 절단 안(4,093자).
+ * 체험 10건·링크 3명·테스트 하루 5번은 원격 상수 값(이메일 하루 상한은 2026-12-10 부터 숫자 없이 channels[EMAIL].quota 로).
  */
 export const INSTRUCTIONS = [
   "자버(Jober) 알림톡·이메일 발송 도구입니다. 대화로 만들면 agent_chat, 자동화 권장 흐름: 1) 처음이면 get_send_readiness 를 부르고 onboarding.nextStep.message 를 안내하세요(보낼 인원을 알면 targets 로 channels[].capacity 도). 2) 보낼 내용을 받으면 몇 초 걸린다고 먼저 알리고 draft_send. 3) 미리보기 이미지(못 보여 주면 preview.previewUrl)와 explanation.text·channelDecision.text 를 보여 주세요. 4) guide.questions 에 남은 것만 사용자에게 묻고 answer_questions, 바뀐 미리보기를 다시 보여 주세요. 5) 확정되면 실발송 전에 send_test 를 권하세요(내 번호·메일은 readiness testSend.prefill, 스페이스 하루 5번). 6) prepare_send → submit_send. 결과에 review 가 있으면 review.message 를 그대로 알리세요. 다음 툴과 인자는 guide.nextActions 를 따르고 다음 할 일은 campaign.status 가 아니라 guide.stage 기준입니다.",
